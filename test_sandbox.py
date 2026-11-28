@@ -50,23 +50,28 @@ class SandboxPolicyTests(unittest.TestCase):
         armed = {"seccomp": {
             "id": "seccomp", "name": "Deny-by-default seccomp enforcement",
             "status": "armed",
-            "detail": "fixed filter installed; seccomp ABI layout verified; /proc/self/status: Seccomp=2, CapEff=0000000000000000",
+            "detail": "fixed filter installed; seccomp ABI layout verified; Seccomp=2 follows successful filter installation",
         }}
-        output = (json.dumps({"checks": before_seccomp}) + "\n" + json.dumps(armed) + "\n").encode()
+        child_status = {"available": True, "fields": {
+            "Seccomp": "0", "NoNewPrivs": "0", "CapEff": "0000000000000000",
+        }}
+        output = (json.dumps({"process_status": {"child_before_chroot": child_status}}) + "\n" +
+                  json.dumps({"checks": before_seccomp}) + "\n" + json.dumps(armed) + "\n").encode()
         with tempfile.TemporaryDirectory() as probe_root, patch("sandbox.subprocess.run", return_value=SimpleNamespace(
             returncode=-sandbox.signal.SIGSYS, stdout=output, stderr=b""
         )):
-            checks = sandbox._run_diagnostic_probe(65534, 65534)
+            checks, reported_status = sandbox._run_diagnostic_probe(65534, 65534)
         self.assertEqual([item["status"] for item in checks[:-1]], ["pass"] * (len(checks) - 1))
         self.assertEqual(checks[-1]["status"], "pass")
         self.assertIn("terminated with SIGSYS", checks[-1]["detail"])
         self.assertIn("Seccomp=2", checks[-1]["detail"])
-        self.assertIn("CapEff=0000000000000000", checks[-1]["detail"])
+        self.assertNotIn("CapEff", checks[0]["detail"])
+        self.assertEqual(reported_status, child_status)
 
         with tempfile.TemporaryDirectory() as probe_root, patch("sandbox.subprocess.run", return_value=SimpleNamespace(
             returncode=0, stdout=output, stderr=b""
         )):
-            checks = sandbox._run_diagnostic_probe(65534, 65534)
+            checks, _reported_status = sandbox._run_diagnostic_probe(65534, 65534)
         self.assertEqual(checks[-1]["status"], "fail")
         self.assertIn("not terminated", checks[-1]["detail"])
 
@@ -107,16 +112,14 @@ class SandboxPolicyTests(unittest.TestCase):
 
         with patch("sandbox._unshare_single_namespace", side_effect=unshare), \
              patch("sandbox._verify_single_private_namespace", side_effect=lambda _pid, namespace: f"{namespace} ID differs"), \
-             patch("sandbox._set_mount_propagation_private") as make_private, \
-             patch("sandbox._proc_status_snapshot", return_value="/proc/self/status: Seccomp=0, NoNewPrivs=0, CapEff=0"):
+             patch("sandbox._set_mount_propagation_private") as make_private:
             checks = []
-            sandbox._run_namespace_preflights(checks, 4321, 99)
+            sandbox._run_namespace_preflights(checks, 4321)
         self.assertEqual([check["id"] for check in checks], [item[0] for item in sandbox.NAMESPACE_PREFLIGHTS])
         self.assertEqual([check["status"] for check in checks], ["pass", "fail", "pass", "pass"])
         self.assertEqual(attempted, [(item[2], item[3]) for item in sandbox.NAMESPACE_PREFLIGHTS])
         make_private.assert_called_once()
         self.assertIn("errno=38 (ENOSYS)", checks[1]["detail"])
-        self.assertIn("Seccomp=0", checks[1]["detail"])
 
     def test_proc_status_parser_keeps_seccomp_nnp_and_all_capability_fields(self):
         parsed = sandbox._parse_proc_status("""Name:\tprobe
@@ -134,18 +137,17 @@ VmRSS:\t12 kB
         self.assertEqual(parsed["CapBnd"], "000001ffffffffff")
         self.assertNotIn("VmRSS", parsed)
 
-    def test_failed_diagnostic_step_includes_errno_and_live_proc_fields(self):
+    def test_failed_diagnostic_step_includes_errno_without_proc_snapshot_side_effects(self):
         checks = []
 
         def fail():
             raise OSError(errno.ENOSYS, "test syscall not implemented")
 
-        sandbox._record_preflight_check(checks, "namespace_network", "Private network namespace", fail, None)
+        sandbox._record_preflight_check(checks, "namespace_network", "Private network namespace", fail)
         detail = checks[0]["detail"]
         self.assertIn("errno=38 (ENOSYS)", detail)
-        self.assertIn("Seccomp=", detail)
-        self.assertIn("NoNewPrivs=", detail)
-        self.assertIn("CapEff=", detail)
+        self.assertNotIn("/proc/self/status", detail)
+        self.assertNotIn("CapEff", detail)
 
     def test_positive_preflight_report_still_keeps_native_launch_disabled(self):
         child_checks = [
@@ -156,7 +158,7 @@ VmRSS:\t12 kB
              patch("sandbox.platform.machine", return_value="aarch64"), \
              patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
              patch("sandbox.os.geteuid", return_value=0), \
-             patch("sandbox._run_diagnostic_probe", return_value=child_checks):
+             patch("sandbox._run_diagnostic_probe", return_value=(child_checks, {"available": True, "fields": {"Seccomp": "0"}})):
             report = sandbox.get_readonly_preflight_report()
         self.assertTrue(report["ok"])
         self.assertFalse(report["launch_enabled"])
@@ -165,6 +167,29 @@ VmRSS:\t12 kB
             {"platform", "sandbox_account"} | {item[0] for item in sandbox.PREFLIGHT_CHILD_CHECKS},
         )
         self.assertIn("does not validate the full launcher", report["message"])
+
+    def test_proc_status_diagnostics_are_separate_and_unavailable_is_not_a_failed_control(self):
+        child_checks = [
+            {"id": check_id, "name": name, "status": "pass", "detail": "control verified"}
+            for check_id, name in sandbox.PREFLIGHT_CHILD_CHECKS
+        ]
+        unavailable = {
+            "available": False, "fields": {},
+            "detail": "/proc/self/status unavailable before chroot: FileNotFoundError",
+        }
+        with patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="aarch64"), \
+             patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
+             patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._proc_status_snapshot", return_value=unavailable), \
+             patch("sandbox._run_diagnostic_probe", return_value=(child_checks, unavailable)):
+            report = sandbox.get_readonly_preflight_report()
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["launch_enabled"])
+        self.assertEqual(report["process_status"], {
+            "host": unavailable, "child_before_chroot": unavailable,
+        })
+        self.assertTrue(all("/proc/self/status" not in check["detail"] for check in report["checks"]))
 
     def test_preflight_report_exposes_host_mismatch_and_failed_checks(self):
         child_checks = [
@@ -175,7 +200,7 @@ VmRSS:\t12 kB
              patch("sandbox.platform.machine", return_value="x86_64"), \
              patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
              patch("sandbox.os.geteuid", return_value=1000), \
-             patch("sandbox._run_diagnostic_probe", return_value=child_checks):
+             patch("sandbox._run_diagnostic_probe", return_value=(child_checks, {"available": False, "fields": {}, "detail": "unavailable"})):
             report = sandbox.get_readonly_preflight_report()
         self.assertFalse(report["ok"])
         self.assertFalse(report["launch_enabled"])

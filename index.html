@@ -51,7 +51,7 @@
     <h2 id="launch-heading">Native app execution</h2>
     <p class="warning"><strong>Disabled and not enabled by this check.</strong> This prototype does not launch uploaded IPA files from the web page. The <code>/launch</code> endpoint remains hard-disabled even if this preflight passes or an environment opt-in is set.</p>
     <p class="note">A same-origin check is only a browser CSRF mitigation; it does not authenticate another local process. Even with the opt-in flag, the server refuses execution if it cannot create private mount/network/IPC/UTS namespaces, a minimal chroot, a dedicated unprivileged identity, hard resource limits, <code>no_new_privs</code>, and the helper's deny-by-default seccomp filter. This is not LiveContainer or a general iOS runtime.</p>
-    <p>Run a fixed, harmless isolation preflight on this host. It does not ask for or read an IPA, does not execute a user-supplied binary, and removes its temporary empty jail after the check. Mount, network, IPC, and UTS namespace flags are tested independently; results include errno, prctl/seccomp ABI details where relevant, and available <code>/proc/self/status</code> fields (<code>Seccomp</code>, <code>NoNewPrivs</code>, and capabilities) to help diagnose kernel or container restrictions.</p>
+    <p>Run a fixed, harmless isolation preflight on this host. It does not ask for or read an IPA, does not execute a user-supplied binary, and removes its temporary empty jail after the check. Mount, network, IPC, and UTS namespace flags are tested independently. Diagnostic <code>/proc/self/status</code> snapshots show the host process and disposable child separately, both before the child enters the empty chroot; a missing <code>/proc</code> inside that jail is expected and is not a failed control.</p>
     <button id="run-preflight" type="button">Check this host's isolation</button>
     <output id="preflight-status" aria-live="polite">No preflight has been run.</output>
     <div id="preflight-report" class="report" aria-live="polite"></div>
@@ -177,6 +177,21 @@
       const host = data.host || {};
       addText(preflightReport, "h3", `Current host: ${host.system || "unknown"} / ${host.architecture || "unknown"}`);
       addText(preflightReport, "p", data.message || "This report does not enable native launch.", "note");
+      addText(preflightReport, "h3", "Process status snapshots (diagnostic only)");
+      addText(preflightReport, "p", "These are not sandbox checks. The child snapshot was captured before chroot; no status read is attempted inside the empty jail.", "note");
+      const snapshots = data.process_status || {};
+      for (const [key, label] of [
+        ["host", "Host process before probe"],
+        ["child_before_chroot", "Disposable child before chroot"]
+      ]) {
+        const snapshot = snapshots[key] || {};
+        addText(preflightReport, "h4", label);
+        if (snapshot.available && snapshot.fields) {
+          addDetails(preflightReport, Object.entries(snapshot.fields));
+        } else {
+          addText(preflightReport, "p", snapshot.detail || "No status snapshot was reported.", "note");
+        }
+      }
       const list = document.createElement("ul");
       for (const check of data.checks || []) {
         const item = document.createElement("li");

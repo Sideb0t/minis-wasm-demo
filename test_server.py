@@ -143,6 +143,14 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual({item["id"] for item in report["checks"]}, expected_ids)
         self.assertTrue(all(item["status"] in {"pass", "fail", "not_run"} for item in report["checks"]))
         self.assertTrue(all(item["detail"] for item in report["checks"]))
+        self.assertEqual(set(report["process_status"]), {"host", "child_before_chroot"})
+        for snapshot in report["process_status"].values():
+            self.assertIn(snapshot["available"], {True, False})
+            if snapshot["available"]:
+                self.assertTrue({"Seccomp", "NoNewPrivs"}.issubset(snapshot["fields"]))
+                self.assertTrue(any(name.startswith("Cap") for name in snapshot["fields"]))
+            else:
+                self.assertTrue(snapshot["detail"])
 
     def test_positive_preflight_response_does_not_unlock_launch(self):
         report = {

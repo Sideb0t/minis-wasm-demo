@@ -180,26 +180,26 @@ def _parse_proc_status(data: str) -> dict[str, str]:
     return values
 
 
-def _proc_status_snapshot(status_fd: int | None) -> str:
+def _proc_status_snapshot() -> dict[str, object]:
     try:
-        if status_fd is None:
-            with open("/proc/self/status", "r", encoding="ascii") as status_file:
-                fields = _parse_proc_status(status_file.read())
-        else:
-            os.lseek(status_fd, 0, os.SEEK_SET)
-            payload = bytearray()
-            while len(payload) < 16384:
-                block = os.read(status_fd, 16384 - len(payload))
-                if not block:
-                    break
-                payload.extend(block)
-            fields = _parse_proc_status(payload.decode("ascii", "replace"))
+        with open("/proc/self/status", "r", encoding="ascii") as status_file:
+            fields = _parse_proc_status(status_file.read())
     except OSError as exc:
-        return f"/proc/self/status unavailable: {type(exc).__name__}: {exc}"
+        return {
+            "available": False,
+            "fields": {},
+            "detail": f"/proc/self/status unavailable before chroot: {type(exc).__name__}: {exc}",
+        }
     if not fields:
-        return "/proc/self/status did not include Seccomp, NoNewPrivs, or capability fields"
-    ordered = [f"{name}={fields[name]}" for name in PROC_STATUS_FIELDS if name in fields]
-    return "/proc/self/status: " + ", ".join(ordered)
+        return {
+            "available": False,
+            "fields": {},
+            "detail": "/proc/self/status did not include Seccomp, NoNewPrivs, or capability fields",
+        }
+    return {
+        "available": True,
+        "fields": {name: fields[name] for name in PROC_STATUS_FIELDS if name in fields},
+    }
 
 
 def _exception_detail(exc: Exception) -> str:
@@ -209,12 +209,12 @@ def _exception_detail(exc: Exception) -> str:
     return detail
 
 
-def _annotate_preflight_detail(detail: str, check_id: str, status_fd: int | None) -> str:
+def _annotate_preflight_detail(detail: str, check_id: str) -> str:
     if check_id in {"privilege_drop", "no_new_privs", "parent_death_signal"}:
         detail += f"; {_prctl_abi_detail()}"
     if check_id == "seccomp":
         detail += f"; {_seccomp_abi_detail()}"
-    return f"{detail}; {_proc_status_snapshot(status_fd)}"
+    return detail
 
 
 def _unshare_and_make_mounts_private() -> None:
@@ -418,7 +418,7 @@ def _run_single_namespace_preflight(supervisor_pid: int, flag: int, namespace: s
 
 
 def _record_preflight_check(checks: list[dict[str, str]], check_id: str, name: str,
-                            operation: Callable[[], str], status_fd: int | None) -> None:
+                            operation: Callable[[], str]) -> None:
     try:
         detail = operation()
         status = "pass"
@@ -426,36 +426,18 @@ def _record_preflight_check(checks: list[dict[str, str]], check_id: str, name: s
         detail = _exception_detail(exc)
         status = "fail"
     checks.append(_preflight_check(
-        check_id, name, status, _annotate_preflight_detail(detail, check_id, status_fd)
+        check_id, name, status, _annotate_preflight_detail(detail, check_id)
     ))
 
 
-def _run_namespace_preflights(checks: list[dict[str, str]], supervisor_pid: int,
-                              status_fd: int | None) -> None:
+def _run_namespace_preflights(checks: list[dict[str, str]], supervisor_pid: int) -> None:
     for check_id, name, flag, namespace in NAMESPACE_PREFLIGHTS:
         _record_preflight_check(
             checks, check_id, name,
             lambda flag=flag, namespace=namespace: _run_single_namespace_preflight(
                 supervisor_pid, flag, namespace
             ),
-            status_fd,
         )
-
-
-def _proc_status_after_seccomp_install(detail: str) -> str:
-    """Report proc status with Seccomp=2 after successful installation, without a denied read."""
-    if detail.startswith("/proc/self/status: "):
-        if "Seccomp=" in detail:
-            values = detail.split(", ")
-            for index, value in enumerate(values):
-                if value.startswith("Seccomp="):
-                    values[index] = "Seccomp=2"
-                    break
-            detail = ", ".join(values)
-        else:
-            detail += ", Seccomp=2"
-        return detail + " (mode 2 follows successful filter installation)"
-    return detail + "; successful filter installation establishes Seccomp mode 2"
 
 
 def _capability_sets_are_empty() -> bool:
@@ -582,12 +564,9 @@ def _write_preflight_line(payload: dict) -> None:
 def _diagnostic_probe_child(uid: int, gid: int, probe_root: str) -> int:
     """Fixed no-op kernel probe; it never accepts or opens an IPA/Mach-O input."""
     supervisor_pid = os.getppid()
+    _write_preflight_line({"process_status": {"child_before_chroot": _proc_status_snapshot()}})
     checks = []
-    try:
-        status_fd = os.open("/proc/self/status", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        status_fd = None
-    _run_namespace_preflights(checks, supervisor_pid, status_fd)
+    _run_namespace_preflights(checks, supervisor_pid)
     steps = (
         ("chroot", "Empty read-only chroot", lambda: _run_chroot_preflight(probe_root)),
         ("resource_limits", "Hard and soft resource limits", _run_limits_preflight),
@@ -596,26 +575,23 @@ def _diagnostic_probe_child(uid: int, gid: int, probe_root: str) -> int:
         ("parent_death_signal", "Parent-death SIGKILL", lambda: _run_parent_death_signal_preflight(supervisor_pid)),
     )
     for check_id, name, operation in steps:
-        _record_preflight_check(checks, check_id, name, operation, status_fd)
+        _record_preflight_check(checks, check_id, name, operation)
     _write_preflight_line({"checks": checks})
 
-    status_before_seccomp = _proc_status_snapshot(status_fd)
     try:
         denied_syscall, audit_arch = _install_fixed_deny_by_default_filter()
     except Exception as exc:
         _write_preflight_line({"seccomp": _preflight_check(
             "seccomp", "Deny-by-default seccomp enforcement", "fail",
-            _annotate_preflight_detail(
-                _exception_detail(exc), "seccomp", status_fd
-            )
+            _annotate_preflight_detail(_exception_detail(exc), "seccomp")
         )})
         return 1
 
     _write_preflight_line({"seccomp": _preflight_check(
         "seccomp", "Deny-by-default seccomp enforcement", "armed",
         f"fixed allowlist installed for audit architecture 0x{audit_arch:08x}; "
-        f"checking that syscall {denied_syscall} is killed; {_seccomp_abi_detail()}; "
-        f"{_proc_status_after_seccomp_install(status_before_seccomp)}"
+        f"checking that syscall {denied_syscall} is killed; Seccomp=2 follows successful filter installation; "
+        f"{_seccomp_abi_detail()}"
     )})
     libc = _libc()
     libc.syscall.restype = ctypes.c_long
@@ -627,8 +603,15 @@ def _diagnostic_probe_child(uid: int, gid: int, probe_root: str) -> int:
     os._exit(1)
 
 
-def _run_diagnostic_probe(uid: int, gid: int) -> list[dict[str, str]]:
+def _unavailable_proc_status(detail: str) -> dict[str, object]:
+    return {"available": False, "fields": {}, "detail": detail}
+
+
+def _run_diagnostic_probe(uid: int, gid: int) -> tuple[list[dict[str, str]], dict[str, object]]:
     names = dict(PREFLIGHT_CHILD_CHECKS)
+    missing_child_status = _unavailable_proc_status(
+        "the disposable child did not report its status snapshot before chroot"
+    )
     empty_results = [
         _preflight_check(check_id, name, "not_run", "the fixed probe did not return a complete result")
         for check_id, name in PREFLIGHT_CHILD_CHECKS
@@ -649,22 +632,35 @@ def _run_diagnostic_probe(uid: int, gid: int) -> list[dict[str, str]]:
             )
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         detail = f"{type(exc).__name__}: {exc}"
-        return [_preflight_check(check_id, names[check_id], "fail", f"could not complete fixed probe: {detail}")
-                for check_id, _name in PREFLIGHT_CHILD_CHECKS]
+        return (
+            [_preflight_check(check_id, names[check_id], "fail", f"could not complete fixed probe: {detail}")
+             for check_id, _name in PREFLIGHT_CHILD_CHECKS],
+            missing_child_status,
+        )
 
     parsed_checks = {}
     seccomp = None
+    child_status = missing_child_status
     try:
         for raw_line in completed.stdout.splitlines():
             event = json.loads(raw_line.decode("ascii"))
+            reported_status = event.get("process_status")
+            if isinstance(reported_status, dict):
+                candidate = reported_status.get("child_before_chroot")
+                if (isinstance(candidate, dict) and isinstance(candidate.get("available"), bool)
+                        and isinstance(candidate.get("fields"), dict)):
+                    child_status = candidate
             for item in event.get("checks", []):
                 parsed_checks[item["id"]] = item
             if "seccomp" in event:
                 seccomp = event["seccomp"]
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
         detail = f"fixed probe returned invalid diagnostics: {type(exc).__name__}: {exc}"
-        return [_preflight_check(check_id, names[check_id], "fail", detail)
-                for check_id, _name in PREFLIGHT_CHILD_CHECKS]
+        return (
+            [_preflight_check(check_id, names[check_id], "fail", detail)
+             for check_id, _name in PREFLIGHT_CHILD_CHECKS],
+            child_status,
+        )
 
     if seccomp and seccomp.get("status") == "armed" and completed.returncode == -signal.SIGSYS:
         seccomp = _preflight_check(
@@ -699,11 +695,12 @@ def _run_diagnostic_probe(uid: int, gid: int) -> list[dict[str, str]]:
             "id": fallback["id"], "name": fallback["name"],
             "status": result.get("status", "fail"), "detail": result.get("detail", "no detail returned"),
         })
-    return results
+    return results, child_status
 
 
 def get_readonly_preflight_report() -> dict:
     """Report the current host's isolation primitives without enabling native launch."""
+    host_process_status = _proc_status_snapshot()
     system = platform.system()
     machine = platform.machine()
     is_linux_arm64 = system.lower() == "linux" and machine.lower() in ("aarch64", "arm64")
@@ -731,15 +728,21 @@ def get_readonly_preflight_report() -> dict:
         ))
 
     if system.lower() == "linux":
-        checks.extend(_run_diagnostic_probe(uid, gid))
+        child_checks, child_process_status = _run_diagnostic_probe(uid, gid)
+        checks.extend(child_checks)
     else:
         checks.extend(_preflight_check(check_id, name, "not_run", "the disposable kernel probe requires Linux")
                       for check_id, name in PREFLIGHT_CHILD_CHECKS)
+        child_process_status = _unavailable_proc_status("the disposable kernel probe requires Linux")
     ready = all(item["status"] == "pass" for item in checks)
     return {
         "ok": ready,
         "checks": checks,
         "host": {"system": system, "architecture": machine, "effective_uid": os.geteuid()},
+        "process_status": {
+            "host": host_process_status,
+            "child_before_chroot": child_process_status,
+        },
         "launch_enabled": False,
         "message": "Isolation preflight checks the current host only. Native launch remains hard-disabled; passing this probe does not validate the full launcher or a physical Minis device.",
     }
