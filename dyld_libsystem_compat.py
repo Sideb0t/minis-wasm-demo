@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A deliberately small, analysis-only Linux bridge policy for libSystem imports.
 
-This module does not look up host symbols, call libc, map a Mach-O image, or
-make an app executable. A future native loader may supply addresses for the
-explicit standard-C allowlist after validating that its host ABI is suitable.
+This Python module does not discover host addresses, call libc, map a Mach-O image,
+or make an app executable. The separate C bridge under prototype/libsystem-bridge
+exists only for a generated ARM64/QEMU ABI fixture; it is not wired into this
+resolver, the native app runner, or the production HTTP endpoint.
 """
 from __future__ import annotations
 
@@ -44,7 +45,7 @@ class LibSystemCompatibilityError(ValueError):
 
 
 def classify_libsystem_symbol(symbol: str) -> str:
-    """Classify a Mach-O symbol without implying it is runtime-resolvable."""
+    """Classify a Mach-O symbol without implying that it is runtime-resolvable."""
     if symbol in LIBSYSTEM_TO_LINUX_LIBC:
         return "linux-libc-standard-c"
     if symbol in LIBSYSTEM_RUNTIME_REQUIREMENTS:
@@ -60,9 +61,10 @@ def resolve_libsystem_imports(
     """Resolve only supported binds whose positive ordinal names libSystem.
 
     ``linux_libc_addresses`` is an explicit caller-supplied map keyed by Linux
-    libc export names (for example ``"strlen"``). It exists so synthetic tests
-    can exercise the policy with fake addresses; production address discovery
-    and ABI validation are intentionally not implemented here.
+    libc export names (for example ``"strlen"``). The map exists for synthetic
+    resolver tests; production address discovery and ABI adaptation are not done
+    here. The isolated C ABI fixture has its own direct, fixed allowlist and
+    never supplies addresses to this Python resolver or a Mach-O image.
 
     Binds to other dependencies are left for a separate provider resolver.
     Rebase records are ignored. Unsupported libSystem imports fail closed.

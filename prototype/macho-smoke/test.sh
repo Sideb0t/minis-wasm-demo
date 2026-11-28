@@ -65,6 +65,7 @@ expect_host_reject "LC_MAIN entry in __DATA" "$BUILD/entry-in-data.macho"
 expect_host_reject "modified linked branch" "$BUILD/modified-linked-code.macho"
 
 if command -v "$AARCH64_CC" >/dev/null 2>&1 && command -v "$QEMU_AARCH64" >/dev/null 2>&1; then
+  PYTHONPATH="$HERE/../..${PYTHONPATH:+:$PYTHONPATH}" python3 -m unittest -v test_dyld_libsystem_bridge
   "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 \
     "$HERE/macho_loader.c" -o "$BUILD/macho_loader.aarch64"
   echo "AARCH64_QEMU_USER_START (Linux/AArch64 process emulated on this host)"
