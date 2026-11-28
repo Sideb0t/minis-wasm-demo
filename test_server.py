@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""HTTP-level tests for the local Minis server routes."""
+"""HTTP-level tests for local inspection and the fail-closed launch endpoint."""
 import json
 import os
 import plistlib
-import platform
 import struct
 import tempfile
 import threading
@@ -11,12 +10,14 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+from types import SimpleNamespace
 from http.server import HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from app_runner import APP_EXECUTABLE
-from server import DemoHandler
+from sandbox import ExecutionStatus
+from server import DemoHandler, _early_root_supervisor_gate
 
 
 def make_test_ipa(path):
@@ -35,6 +36,38 @@ def make_test_ipa(path):
 
 
 class LocalServerTests(unittest.TestCase):
+    def test_root_startup_gate_rejects_non_isolated_python_before_project_imports(self):
+        flags = SimpleNamespace(isolated=False, no_site=False, no_user_site=False, ignore_environment=False)
+        with patch("server.os.geteuid", return_value=0), patch("server.sys.flags", flags):
+            with self.assertRaisesRegex(SystemExit, "-I -S"):
+                _early_root_supervisor_gate()
+
+    def test_root_startup_gate_adds_verified_project_to_isolated_import_path(self):
+        flags = SimpleNamespace(isolated=True, no_site=True, no_user_site=True, ignore_environment=True)
+        project_root = str(Path(__file__).resolve().parent)
+        original_path = list(os.sys.path)
+        try:
+            while project_root in os.sys.path:
+                os.sys.path.remove(project_root)
+            with patch("server.os.geteuid", return_value=0), \
+                 patch("server.sys.flags", flags), \
+                 patch("server.os.stat", return_value=SimpleNamespace(st_mode=0o100755, st_uid=0)), \
+                 patch.dict(os.environ, {}, clear=True):
+                _early_root_supervisor_gate()
+            self.assertEqual(os.sys.path[0], project_root)
+        finally:
+            os.sys.path[:] = original_path
+
+    def test_root_startup_gate_rejects_injection_variables(self):
+        flags = SimpleNamespace(isolated=True, no_site=True, no_user_site=True, ignore_environment=True)
+        for variable in ("PYTHONPATH", "TMPDIR"):
+            with self.subTest(variable=variable), \
+                 patch("server.os.geteuid", return_value=0), \
+                 patch("server.sys.flags", flags), \
+                 patch.dict(os.environ, {variable: "/tmp/injected"}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "override variables"):
+                    _early_root_supervisor_gate()
+
     @classmethod
     def setUpClass(cls):
         cls.httpd = HTTPServer(("127.0.0.1", 0), DemoHandler)
@@ -48,19 +81,19 @@ class LocalServerTests(unittest.TestCase):
         cls.httpd.server_close()
         cls.thread.join(timeout=2)
 
-    def test_health_discloses_inspection_not_execution(self):
-        with urllib.request.urlopen(self.base + "/health", timeout=3) as response:
-            data = json.load(response)
+    def test_health_discloses_inspection_but_not_default_execution(self):
+        with patch("server.get_execution_status", return_value=ExecutionStatus(
+            False, "Native execution is disabled by default."
+        )), patch.dict(os.environ, {}, clear=True):
+            with urllib.request.urlopen(self.base + "/health", timeout=3) as response:
+                data = json.load(response)
         self.assertTrue(data["ipa_inspection"])
-        self.assertEqual(
-            data["ipa_execution"],
-            platform.machine().lower() in ("aarch64", "arm64")
-            and APP_EXECUTABLE.is_file()
-            and os.access(APP_EXECUTABLE, os.X_OK),
-        )
-        self.assertIn("no Darwin or UIKit", data["ipa_execution_scope"])
+        self.assertFalse(data["ipa_execution"])
+        self.assertFalse(data["ipa_execution_enabled"])
+        self.assertIn("disabled by default", data["ipa_execution_reason"])
+        self.assertIn("seccomp", data["ipa_execution_scope"])
 
-    def test_upload_returns_inspection_report(self):
+    def test_upload_returns_inspection_report_even_when_execution_is_disabled(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "smoke.ipa"
             make_test_ipa(path)
@@ -92,9 +125,7 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual(context.exception.code, 422)
         self.assertIn("IPA", json.load(context.exception)["error"])
 
-    def test_launch_route_refuses_non_aarch64_hosts(self):
-        if platform.machine().lower() in ("aarch64", "arm64"):
-            self.skipTest("this host can attempt only the explicitly supported ARM64 subset")
+    def test_launch_is_disabled_for_a_direct_local_request_before_reading_upload(self):
         request = urllib.request.Request(
             self.base + "/launch",
             data=b"not an IPA",
@@ -102,13 +133,21 @@ class LocalServerTests(unittest.TestCase):
                 "Content-Type": "application/octet-stream",
                 "X-IPA-Filename": "bad.ipa",
                 "Origin": self.base,
+                # A local process can forge these headers; they are not auth.
+                "Sec-Fetch-Site": "same-origin",
             },
             method="POST",
         )
-        with self.assertRaises(urllib.error.HTTPError) as context:
-            urllib.request.urlopen(request, timeout=5)
+        with patch("server.get_execution_status", return_value=ExecutionStatus(
+            False, "Native execution is disabled by default."
+        )), patch("server.run_ipa") as mock_run, \
+             patch("server.tempfile.NamedTemporaryFile") as mock_temp:
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(request, timeout=5)
         self.assertEqual(context.exception.code, 501)
-        self.assertIn("Linux/AArch64", json.load(context.exception)["error"])
+        self.assertIn("disabled by default", json.load(context.exception)["error"])
+        mock_run.assert_not_called()
+        mock_temp.assert_not_called()
 
     def test_launch_route_rejects_cross_origin_requests(self):
         request = urllib.request.Request(
@@ -126,7 +165,7 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual(context.exception.code, 403)
 
     @patch("server.run_ipa", return_value={"app": {"display_name": "Mini Smoke"}, "return_value": 42})
-    def test_launch_route_streams_to_runner_and_removes_temporary_ipa(self, mock_run):
+    def test_launch_route_streams_to_runner_only_after_sandbox_preflight(self, mock_run):
         request = urllib.request.Request(
             self.base + "/launch",
             data=b"synthetic package bytes",
@@ -137,8 +176,11 @@ class LocalServerTests(unittest.TestCase):
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            result = json.load(response)
+        with patch("server.get_execution_status", return_value=ExecutionStatus(
+            True, "preflight passed", 65534, 65534
+        )):
+            with urllib.request.urlopen(request, timeout=5) as response:
+                result = json.load(response)
         self.assertEqual(result["return_value"], 42)
         self.assertEqual(result["app"]["display_name"], "Mini Smoke")
         mock_run.assert_called_once()

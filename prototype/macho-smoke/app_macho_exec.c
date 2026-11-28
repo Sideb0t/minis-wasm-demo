@@ -9,9 +9,11 @@
  * entry. It intentionally executes app code only on Linux/AArch64; other hosts
  * validate and refuse.
  *
- * App code runs with the helper's OS identity and is NOT sandboxed. Only run
- * software the user trusts. The Python wrapper adds time/resource limits, not
- * a security boundary.
+ * Production invocation is supported only through app_runner.py's chroot,
+ * unprivileged-UID, namespace, resource-limit, and no_new_privs setup. This
+ * helper installs a deny-by-default seccomp filter immediately before LC_MAIN.
+ * The explicit QEMU fixture-only build bypasses that kernel filter for known
+ * generated tests and must never be used as a production helper.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,9 +25,27 @@
 #include <string.h>
 
 #if defined(__linux__)
+#include <stddef.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <dirent.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
+
+#if defined(__linux__) && defined(__aarch64__) && !defined(OPEN_MINIS_QEMU_FIXTURE_ONLY)
+#define SANDBOX_POLICY_MARKER "APP_MACHO_EXEC_SANDBOX=seccomp-deny-default-v1"
+#else
+#define SANDBOX_POLICY_MARKER "APP_MACHO_EXEC_SANDBOX=unsupported"
 #endif
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -262,6 +282,9 @@ static int parse_image(const uint8_t *image, size_t length,
         } else if (unsupported_command(command)) {
             *reason_out = "dynamic libraries and dyld are not yet supported";
             return -1;
+        } else {
+            *reason_out = "unknown Mach-O load commands are refused";
+            return -1;
         }
         command_at += command_size;
     }
@@ -333,11 +356,161 @@ static int write_result_line(int fd, int result) {
     }
     return 0;
 }
+
+static int install_app_seccomp(void) {
+#if defined(OPEN_MINIS_QEMU_FIXTURE_ONLY)
+    /* Test-only build for generated fixtures under user-mode QEMU; never production. */
+    return 0;
+#else
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        return -1;
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_write, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_exit, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_exit_group, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+    };
+    struct sock_fprog program = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+#endif
+}
+#endif
+
+#if defined(__linux__) && defined(__aarch64__) && !defined(OPEN_MINIS_QEMU_FIXTURE_ONLY)
+static int verify_resource_limits(void) {
+    const struct {
+        int resource_id;
+        rlim_t expected;
+    } limits[] = {
+        {RLIMIT_CORE, 0},
+        {RLIMIT_CPU, 3},
+        {RLIMIT_AS, 768ull * 1024ull * 1024ull},
+        {RLIMIT_DATA, 768ull * 1024ull * 1024ull},
+        {RLIMIT_FSIZE, 64ull * 1024ull},
+        {RLIMIT_NOFILE, 32},
+        {RLIMIT_STACK, 16ull * 1024ull * 1024ull},
+        {RLIMIT_NPROC, 8},
+        {RLIMIT_MEMLOCK, 0},
+    };
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        struct rlimit current;
+        if (getrlimit(limits[i].resource_id, &current) != 0 ||
+            current.rlim_cur != limits[i].expected || current.rlim_max != limits[i].expected)
+            return fail("production helper requires the configured hard and soft resource limits");
+    }
+    return 0;
+}
+
+static int verify_no_capabilities(void) {
+    struct __user_cap_header_struct header = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid = 0,
+    };
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] = {{0}};
+    if (syscall(SYS_capget, &header, data) != 0)
+        return fail("production helper could not verify its Linux capability sets");
+    for (size_t i = 0; i < _LINUX_CAPABILITY_U32S_3; i++) {
+        if (data[i].effective != 0 || data[i].permitted != 0 || data[i].inheritable != 0)
+            return fail("production helper requires empty Linux capability sets");
+    }
+    return 0;
+}
+
+static int verify_launcher_socket(int fd) {
+    int socket_type = 0;
+    socklen_t socket_type_size = sizeof(socket_type);
+    struct ucred peer;
+    socklen_t peer_size = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_size) != 0 ||
+        socket_type != SOCK_SEQPACKET ||
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 || peer.uid != 0)
+        return fail("production helper requires an inherited root-supervisor launch socket");
+    if (close(fd) != 0)
+        return fail("could not close the supervisor socket before app entry");
+    return 0;
+}
+
+static int verify_jail_root(int jail_root_fd) {
+    struct stat expected_root, actual_root, helper, image;
+    if (fstat(jail_root_fd, &expected_root) != 0 || !S_ISDIR(expected_root.st_mode) ||
+        stat("/", &actual_root) != 0 || expected_root.st_dev != actual_root.st_dev ||
+        expected_root.st_ino != actual_root.st_ino || expected_root.st_uid != 0 ||
+        (expected_root.st_mode & 0777) != 0555)
+        return fail("production helper requires the exact read-only jail root opened by its supervisor");
+    if (lstat("/app_macho_exec", &helper) != 0 || !S_ISREG(helper.st_mode) ||
+        helper.st_uid != getuid() || helper.st_gid != getgid() ||
+        (helper.st_mode & 0777) != 0500 ||
+        lstat("/app.macho", &image) != 0 || !S_ISREG(image.st_mode) ||
+        image.st_uid != getuid() || image.st_gid != getgid() ||
+        (image.st_mode & 0777) != 0400)
+        return fail("production helper requires only its read-only runner and app image in the jail");
+
+    DIR *root = opendir("/");
+    if (!root)
+        return fail("could not inspect the production jail root");
+    int saw_helper = 0, saw_image = 0, invalid_entry = 0;
+    struct dirent *entry;
+    while ((entry = readdir(root)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (strcmp(entry->d_name, "app_macho_exec") == 0)
+            saw_helper++;
+        else if (strcmp(entry->d_name, "app.macho") == 0)
+            saw_image++;
+        else
+            invalid_entry = 1;
+    }
+    int close_result = closedir(root);
+    if (invalid_entry || saw_helper != 1 || saw_image != 1 || close_result != 0)
+        return fail("production jail root must contain only the expected runner and app image");
+    if (close(jail_root_fd) != 0)
+        return fail("could not close the verified jail-root descriptor");
+    return 0;
+}
+
+static int verify_production_sandbox(int launch_fd, int jail_root_fd) {
+    if (getuid() == 0 || geteuid() == 0 || getuid() != geteuid() ||
+        getgid() != getegid() || getgroups(0, NULL) != 0)
+        return fail("production helper requires a dropped, single-identity sandbox account");
+    if (verify_no_capabilities() != 0)
+        return 1;
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
+        return fail("production helper requires PR_SET_NO_NEW_PRIVS from its sandbox launcher");
+    int parent_death_signal = 0;
+    if (prctl(PR_GET_PDEATHSIG, &parent_death_signal, 0, 0, 0) != 0 ||
+        parent_death_signal != SIGKILL)
+        return fail("production helper requires the sandbox parent-death signal");
+    if (verify_resource_limits() != 0)
+        return 1;
+    if (verify_launcher_socket(launch_fd) != 0)
+        return 1;
+    return verify_jail_root(jail_root_fd);
+}
 #endif
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--sandbox-policy-version") == 0) {
+        puts(SANDBOX_POLICY_MARKER);
+        return 0;
+    }
+#if defined(__linux__) && defined(__aarch64__) && !defined(OPEN_MINIS_QEMU_FIXTURE_ONLY)
+    if (argc != 6) {
+#else
     if (argc != 4) {
-        fprintf(stderr, "usage: %s <thin-ios-arm64-macho> <app-name> <result-fd>\n", argv[0]);
+#endif
+        fprintf(stderr, "usage: %s <thin-ios-arm64-macho> <app-name> <result-fd> [launcher-socket-fd jail-root-fd]\n", argv[0]);
         return 2;
     }
     char *fd_end = NULL;
@@ -345,6 +518,23 @@ int main(int argc, char **argv) {
     long result_fd_value = strtol(argv[3], &fd_end, 10);
     if (errno != 0 || !fd_end || *fd_end != '\0' || result_fd_value < 3 || result_fd_value > INT_MAX)
         return fail("invalid app-result file descriptor");
+#if defined(__linux__) && defined(__aarch64__) && !defined(OPEN_MINIS_QEMU_FIXTURE_ONLY)
+    char *launch_fd_end = NULL;
+    errno = 0;
+    long launch_fd_value = strtol(argv[4], &launch_fd_end, 10);
+    if (errno != 0 || !launch_fd_end || *launch_fd_end != '\0' ||
+        launch_fd_value < 3 || launch_fd_value > INT_MAX || launch_fd_value == result_fd_value)
+        return fail("invalid sandbox launcher socket descriptor");
+    char *jail_fd_end = NULL;
+    errno = 0;
+    long jail_root_fd_value = strtol(argv[5], &jail_fd_end, 10);
+    if (errno != 0 || !jail_fd_end || *jail_fd_end != '\0' ||
+        jail_root_fd_value < 3 || jail_root_fd_value > INT_MAX ||
+        jail_root_fd_value == result_fd_value || jail_root_fd_value == launch_fd_value)
+        return fail("invalid sandbox jail-root descriptor");
+    if (verify_production_sandbox((int)launch_fd_value, (int)jail_root_fd_value) != 0)
+        return 1;
+#endif
     uint8_t *image = NULL;
     size_t length = 0;
     if (load_file(argv[1], &image, &length) != 0)
@@ -456,13 +646,16 @@ int main(int argc, char **argv) {
     uint8_t *entry = (uint8_t *)memory + (size_t)(entry_vmaddr - base);
     free(image);
     __builtin___clear_cache((char *)entry, (char *)entry + 4);
+    if (install_app_seccomp() != 0) {
+        munmap(memory, span);
+        return fail("could not install the deny-by-default app seccomp policy");
+    }
     int result = ((app_main_fn)entry)(1, app_argv, app_envp, app_apple);
     if (write_result_line((int)result_fd_value, result) != 0) {
-        munmap(memory, span);
         return fail("could not write app result to the dedicated result channel");
     }
-    munmap(memory, span);
-    return 0;
+    syscall(__NR_exit_group, 0);
+    __builtin_unreachable();
 #else
     free(image);
     fprintf(stderr, "app_macho_exec: validated iOS ARM64 image, but execution requires Linux/AArch64\n");

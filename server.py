@@ -1,10 +1,68 @@
 #!/usr/bin/env python3
 """Local Open Minis server: WASM smoke test, IPA inspector, and constrained Mach-O runner."""
+import os
+import sys
+
+
+def _early_root_supervisor_gate():
+    """Reject unsafe root startup before importing project or application modules."""
+    if os.geteuid() != 0:
+        return
+    flags = sys.flags
+    unsafe_environment = (
+        "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP",
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+        "TMPDIR", "TEMP", "TMP",
+    )
+    if not (flags.isolated and flags.no_site and flags.no_user_site and flags.ignore_environment):
+        raise SystemExit("Refusing root startup: launch Python with -I -S in a clean environment.")
+    if any(name in os.environ for name in unsafe_environment):
+        raise SystemExit("Refusing root startup: Python, loader, and temporary-directory override variables must be absent.")
+
+    def trusted_path(path, allow_symlink=False):
+        absolute = os.path.abspath(path)
+        resolved = os.path.realpath(absolute)
+        if not allow_symlink and absolute != resolved:
+            return False
+        try:
+            metadata = os.stat(resolved, follow_symlinks=False)
+            if metadata.st_mode & 0o170000 != 0o100000 or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+                return False
+            current = resolved
+            while True:
+                metadata = os.stat(current, follow_symlinks=False)
+                if metadata.st_uid != 0 or metadata.st_mode & 0o022:
+                    return False
+                parent = os.path.dirname(current)
+                if parent == current:
+                    return True
+                current = parent
+        except OSError:
+            return False
+
+    project_root = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    if project_root != os.path.dirname(os.path.abspath(__file__)):
+        raise SystemExit("Refusing root startup: the project path must not traverse symlinks.")
+    required_sources = (
+        "server.py", "app_runner.py", "sandbox.py", "ipa_analyzer.py",
+        "dependency_graph.py", "dyld_exports.py", "dyld_runtime.py", "dyld_chained.py",
+    )
+    if not trusted_path(sys.executable, allow_symlink=True) or not all(
+        trusted_path(os.path.join(project_root, name)) for name in required_sources
+    ):
+        raise SystemExit("Refusing root startup: Python and supervisor files must be root-owned and not writable by group/others.")
+    if project_root in sys.path:
+        sys.path.remove(project_root)
+    sys.path.insert(0, project_root)
+
+
+if __name__ == "__main__":
+    _early_root_supervisor_gate()
+
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePosixPath
 import ipaddress
 import json
-import os
 import platform
 import re
 import tempfile
@@ -12,6 +70,7 @@ from urllib.parse import unquote, urlsplit
 
 from app_runner import APP_EXECUTABLE, AppExecutionError, AppExecutionUnavailable, run_ipa
 from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
+from sandbox import execution_enabled, get_execution_status, root_supervisor_preflight_ready
 
 HOST = "127.0.0.1"
 PORT = 8080
@@ -42,16 +101,14 @@ class DemoHandler(BaseHTTPRequestHandler):
             "/demo.wasm": ("demo.wasm", "application/wasm"),
         }
         if self.path == "/health":
-            can_execute = (
-                platform.machine().lower() in ("aarch64", "arm64")
-                and APP_EXECUTABLE.is_file()
-                and os.access(APP_EXECUTABLE, os.X_OK)
-            )
+            execution_status = get_execution_status(APP_EXECUTABLE)
             self._json(200, {
                 "ok": True,
                 "ipa_inspection": True,
-                "ipa_execution": can_execute,
-                "ipa_execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; no Darwin or UIKit",
+                "ipa_execution": execution_status.available,
+                "ipa_execution_enabled": execution_enabled(),
+                "ipa_execution_reason": execution_status.reason,
+                "ipa_execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; static helper in a chroot with unprivileged UID, resource limits, namespaces, no_new_privs, and deny-by-default seccomp",
             })
             return
         route = routes.get(self.path)
@@ -118,6 +175,10 @@ class DemoHandler(BaseHTTPRequestHandler):
         fetch_site = self.headers.get("Sec-Fetch-Site")
         if not same_origin or (fetch_site and fetch_site != "same-origin"):
             self._json(403, {"error": "App launch accepts only same-origin requests from this local page."})
+            return
+        execution_status = get_execution_status(APP_EXECUTABLE)
+        if not execution_status.available:
+            self._json(501, {"error": execution_status.reason})
             return
         if not self.headers.get("Content-Type", "").lower().startswith("application/octet-stream"):
             self._json(415, {"error": "Upload must use application/octet-stream."})
@@ -209,7 +270,9 @@ class DemoHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if os.geteuid() == 0 and not root_supervisor_preflight_ready():
+        raise SystemExit("Refusing to run the root supervisor: use an isolated root-owned Python installation and project tree.")
     print(f"Serving on http://{HOST}:{PORT}/ (Ctrl+C to stop)")
-    print(f"IPA inspection and constrained launch accept local uploads up to {MAX_IPA_BYTES // (1024 * 1024)} MiB.")
-    print("Launch supports only dependency-free iOS ARM64 executables on Linux/AArch64; app code is not sandboxed.")
+    print(f"IPA inspection accepts local uploads up to {MAX_IPA_BYTES // (1024 * 1024)} MiB.")
+    print(f"Native execution status: {get_execution_status(APP_EXECUTABLE).reason}")
     HTTPServer((HOST, PORT), DemoHandler).serve_forever()

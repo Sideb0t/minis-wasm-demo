@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Tests for native execution's fail-closed sandbox controls."""
+from __future__ import annotations
+
+import os
+import stat
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import sandbox
+
+
+class SandboxPolicyTests(unittest.TestCase):
+    def test_native_execution_requires_explicit_exact_opt_in(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(sandbox.execution_enabled())
+        with patch.dict(os.environ, {sandbox.ENABLE_ENV: "true"}, clear=True):
+            self.assertFalse(sandbox.execution_enabled())
+        with patch.dict(os.environ, {sandbox.ENABLE_ENV: "1"}, clear=True):
+            self.assertTrue(sandbox.execution_enabled())
+
+    def test_default_status_does_not_attempt_a_sandbox_probe(self):
+        with patch.dict(os.environ, {}, clear=True), patch("sandbox._run_sandbox_probe") as probe:
+            status = sandbox.get_execution_status("/missing/helper")
+        self.assertFalse(status.available)
+        self.assertIn("disabled by default", status.reason)
+        probe.assert_not_called()
+
+    def test_probe_root_is_owned_and_cleaned_by_the_supervisor_process(self):
+        with patch("sandbox.tempfile.TemporaryDirectory") as temporary_directory, \
+             patch("sandbox.subprocess.run", return_value=SimpleNamespace(returncode=0, stderr=b"")) as run:
+            temporary_directory.return_value.__enter__.return_value = "/tmp/open-minis-probe"
+            ready, reason = sandbox._run_sandbox_probe(1234, 1234)
+        self.assertTrue(ready, reason)
+        self.assertEqual(run.call_args.args[0][-1], "/tmp/open-minis-probe")
+        temporary_directory.return_value.__exit__.assert_called_once()
+
+    def test_helper_policy_marker_is_read_without_executing_helper(self):
+        with tempfile.NamedTemporaryFile() as helper, \
+             patch("sandbox.subprocess.run", side_effect=AssertionError("must not execute helper")):
+            helper.write(sandbox.HELPER_POLICY_MARKER)
+            helper.flush()
+            self.assertTrue(sandbox._helper_has_seccomp_profile(helper.name))
+
+    def test_helper_in_user_writable_tree_is_not_trusted_for_root_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "helper"
+            helper.write_bytes(b"static helper")
+            helper.chmod(0o755)
+            self.assertFalse(sandbox._path_is_root_trusted(helper))
+
+    def test_root_runtime_rejects_python_and_loader_injection_environment(self):
+        flags = SimpleNamespace(isolated=True, no_site=True, no_user_site=True, ignore_environment=True)
+        for variable in sandbox.UNSAFE_RUNTIME_ENVIRONMENT:
+            with self.subTest(variable=variable), \
+                 patch("sandbox.sys.flags", flags), \
+                 patch("sandbox.sys.executable", "/usr/bin/python3"), \
+                 patch("sandbox._path_is_root_trusted", return_value=True), \
+                 patch.dict(os.environ, {variable: "/tmp/injected"}, clear=True):
+                self.assertFalse(sandbox._runtime_is_sanitized())
+
+    def test_namespace_attestation_rejects_an_inherited_mount_namespace(self):
+        same_namespace = SimpleNamespace(st_dev=7, st_ino=11)
+        with patch("sandbox.os.stat", return_value=same_namespace):
+            with self.assertRaisesRegex(PermissionError, "private mnt namespace"):
+                sandbox._verify_private_namespaces(4321)
+
+    def test_unsanitized_root_runtime_fails_before_identity_lookup_or_probe(self):
+        with patch.dict(os.environ, {sandbox.ENABLE_ENV: "1"}), \
+             patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="aarch64"), \
+             patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._runtime_is_sanitized", return_value=False), \
+             patch("sandbox.pwd.getpwnam") as identity_lookup, \
+             patch("sandbox._run_sandbox_probe") as probe:
+            status = sandbox.get_execution_status("/missing/helper")
+        self.assertFalse(status.available)
+        self.assertIn("root-owned Python runtime started with -I -S", status.reason)
+        identity_lookup.assert_not_called()
+        probe.assert_not_called()
+
+    def test_user_writable_supervisor_tree_fails_before_sandbox_probe(self):
+        with patch.dict(os.environ, {sandbox.ENABLE_ENV: "1"}), \
+             patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="aarch64"), \
+             patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._runtime_is_sanitized", return_value=True), \
+             patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=1234, pw_gid=1234)), \
+             patch("sandbox._supervisor_sources_are_root_trusted", return_value=False), \
+             patch("sandbox._run_sandbox_probe") as probe:
+            status = sandbox.get_execution_status("/not-needed/helper")
+        self.assertFalse(status.available)
+        self.assertIn("Python supervisor modules", status.reason)
+        probe.assert_not_called()
+
+    def test_x86_host_is_rejected_even_with_opt_in(self):
+        with patch.dict(os.environ, {sandbox.ENABLE_ENV: "1"}), \
+             patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="x86_64"):
+            status = sandbox.get_execution_status("/missing/helper")
+        self.assertFalse(status.available)
+        self.assertIn("Linux/AArch64", status.reason)
+
+    def test_failed_namespace_probe_fails_closed_after_all_other_checks(self):
+        with tempfile.NamedTemporaryFile() as helper, \
+             patch.dict(os.environ, {sandbox.ENABLE_ENV: "1"}), \
+             patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="aarch64"), \
+             patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._runtime_is_sanitized", return_value=True), \
+             patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=1234, pw_gid=1234)), \
+             patch("sandbox._supervisor_sources_are_root_trusted", return_value=True), \
+             patch("sandbox._path_is_root_trusted", return_value=True), \
+             patch("sandbox._is_static_aarch64_elf", return_value=True), \
+             patch("sandbox._helper_has_seccomp_profile", return_value=True), \
+             patch("sandbox._run_sandbox_probe", return_value=(False, "unshare: Operation not permitted")):
+            os.chmod(helper.name, 0o755)
+            status = sandbox.get_execution_status(helper.name)
+        self.assertFalse(status.available)
+        self.assertIn("Operation not permitted", status.reason)
+        self.assertIsNone(status.uid)
+
+    def test_static_aarch64_elf_check_rejects_interpreter_and_accepts_no_interp(self):
+        def make_elf(path: Path, interp: bool) -> None:
+            payload = bytearray(64 + 56)
+            payload[:4] = b"\x7fELF"
+            payload[4] = 2  # ELFCLASS64
+            payload[5] = 1  # little-endian
+            struct.pack_into("<H", payload, 18, 183)  # EM_AARCH64
+            struct.pack_into("<Q", payload, 32, 64)  # e_phoff
+            struct.pack_into("<H", payload, 54, 56)  # e_phentsize
+            struct.pack_into("<H", payload, 56, 1)  # e_phnum
+            struct.pack_into("<I", payload, 64, 3 if interp else 1)  # PT_INTERP/PT_LOAD
+            path.write_bytes(payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "helper"
+            make_elf(path, interp=False)
+            self.assertTrue(sandbox._is_static_aarch64_elf(path))
+            make_elf(path, interp=True)
+            self.assertFalse(sandbox._is_static_aarch64_elf(path))
+
+    def test_resource_limits_are_hard_and_any_setrlimit_error_propagates(self):
+        calls = []
+        with patch("sandbox.resource.setrlimit", side_effect=lambda limit, values: calls.append((limit, values))):
+            sandbox._apply_resource_limits()
+        self.assertGreaterEqual(len(calls), 7)
+        self.assertTrue(all(soft == hard for _limit, (soft, hard) in calls))
+        with patch("sandbox.resource.setrlimit", side_effect=PermissionError("limit unavailable")):
+            with self.assertRaises(PermissionError):
+                sandbox._apply_resource_limits()
+
+    def test_child_setup_aborts_before_chroot_when_namespaces_are_unavailable(self):
+        prepare = sandbox.make_preexec_fn("/tmp/jail", 65534, 65534)
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox.os.getppid", return_value=os.getpid()), \
+             patch("sandbox._unshare_and_make_mounts_private", side_effect=PermissionError("namespace denied")), \
+             patch("sandbox.os.chroot") as chroot:
+            with self.assertRaisesRegex(PermissionError, "namespace denied"):
+                prepare()
+        chroot.assert_not_called()
+
+    def test_child_setup_orders_namespaces_limits_jail_identity_and_kernel_guards(self):
+        events = []
+        supervisor_pid = os.getpid()
+        prepare = sandbox.make_preexec_fn("/tmp/jail", 65534, 65534)
+
+        def record_prctl(option, _value, operation):
+            events.append(("prctl", option, operation))
+
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox.os.getppid", return_value=supervisor_pid), \
+             patch("sandbox._unshare_and_make_mounts_private", side_effect=lambda: events.append("namespaces")), \
+             patch("sandbox._verify_private_namespaces", side_effect=lambda _pid: events.append("namespace-attested")), \
+             patch("sandbox._apply_resource_limits", side_effect=lambda: events.append("limits")), \
+             patch("sandbox.os.chroot", side_effect=lambda _path: events.append("chroot")), \
+             patch("sandbox.os.chdir", side_effect=lambda _path: events.append("chdir")), \
+             patch("sandbox._drop_to_identity", side_effect=lambda _uid, _gid: events.append("identity")), \
+             patch("sandbox._prctl", side_effect=record_prctl), \
+             patch("sandbox.os.umask", side_effect=lambda _mask: events.append("umask")):
+            prepare()
+
+        self.assertEqual(events, [
+            "namespaces", "namespace-attested", "limits", "chroot", "chdir", "identity",
+            ("prctl", sandbox.PR_SET_NO_NEW_PRIVS, "set PR_SET_NO_NEW_PRIVS"),
+            ("prctl", sandbox.PR_SET_PDEATHSIG, "set parent-death signal"), "umask",
+        ])
+
+    def test_child_namespace_attestation_failure_aborts_before_chroot(self):
+        prepare = sandbox.make_preexec_fn("/tmp/jail", 65534, 65534)
+        supervisor_pid = os.getpid()
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox.os.getppid", return_value=supervisor_pid), \
+             patch("sandbox._unshare_and_make_mounts_private"), \
+             patch("sandbox._verify_private_namespaces", side_effect=PermissionError("namespace not isolated")), \
+             patch("sandbox.os.chroot") as chroot:
+            with self.assertRaisesRegex(PermissionError, "namespace not isolated"):
+                prepare()
+        chroot.assert_not_called()
+
+    def test_identity_drop_failure_stops_before_gid_or_uid_change(self):
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._prctl"), \
+             patch("sandbox.os.setgroups", side_effect=PermissionError("cannot clear groups")), \
+             patch("sandbox.os.setgid") as setgid, patch("sandbox.os.setuid") as setuid:
+            with self.assertRaisesRegex(PermissionError, "cannot clear groups"):
+                sandbox._drop_to_identity(65534, 65534)
+        setgid.assert_not_called()
+        setuid.assert_not_called()
+
+    def test_no_new_privs_failure_aborts_before_parent_death_setup(self):
+        prepare = sandbox.make_preexec_fn("/tmp/jail", 65534, 65534)
+        supervisor_pid = os.getpid()
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox.os.getppid", return_value=supervisor_pid), \
+             patch("sandbox._unshare_and_make_mounts_private"), \
+             patch("sandbox._verify_private_namespaces"), \
+             patch("sandbox._apply_resource_limits"), patch("sandbox.os.chroot"), \
+             patch("sandbox.os.chdir"), patch("sandbox._drop_to_identity"), \
+             patch("sandbox._prctl", side_effect=PermissionError("no_new_privs denied")) as prctl, \
+             patch("sandbox.os.umask") as umask:
+            with self.assertRaisesRegex(PermissionError, "no_new_privs denied"):
+                prepare()
+        self.assertEqual(prctl.call_args.args[0], sandbox.PR_SET_NO_NEW_PRIVS)
+        prctl.assert_called_once()
+        umask.assert_not_called()
+
+    def test_parent_death_signal_failure_aborts_child_setup(self):
+        prepare = sandbox.make_preexec_fn("/tmp/jail", 65534, 65534)
+        supervisor_pid = os.getpid()
+
+        def fail_pdeath(option, _value, _operation):
+            if option == sandbox.PR_SET_PDEATHSIG:
+                raise PermissionError("PDEATHSIG denied")
+
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox.os.getppid", return_value=supervisor_pid), \
+             patch("sandbox._unshare_and_make_mounts_private"), \
+             patch("sandbox._verify_private_namespaces"), \
+             patch("sandbox._apply_resource_limits"), patch("sandbox.os.chroot"), \
+             patch("sandbox.os.chdir"), patch("sandbox._drop_to_identity"), \
+             patch("sandbox._prctl", side_effect=fail_pdeath), \
+             patch("sandbox.os.umask") as umask:
+            with self.assertRaisesRegex(PermissionError, "PDEATHSIG denied"):
+                prepare()
+        umask.assert_not_called()
+
+    def test_jail_staging_contains_only_readonly_helper_and_app_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "jail"
+            root.mkdir()
+            helper = Path(directory) / "helper"
+            image = Path(directory) / "source.macho"
+            helper.write_bytes(b"static helper")
+            image.write_bytes(b"synthetic Mach-O")
+            helper.chmod(0o755)
+            sandbox.stage_jail_files(helper, image, root, os.getuid(), os.getgid())
+            self.assertEqual(sorted(item.name for item in root.iterdir()), ["app.macho", "app_macho_exec"])
+            self.assertEqual((root / "app.macho").read_bytes(), b"synthetic Mach-O")
+            self.assertEqual(stat.S_IMODE((root / "app.macho").stat().st_mode), 0o400)
+            self.assertEqual(stat.S_IMODE((root / "app_macho_exec").stat().st_mode), 0o500)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o555)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

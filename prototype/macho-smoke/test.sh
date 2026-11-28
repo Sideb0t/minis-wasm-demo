@@ -84,7 +84,27 @@ with zipfile.ZipFile(sys.argv[1], "r") as archive:
         target.write(source.read())
 PY
   "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 \
+    "$HERE/app_macho_exec.c" -o "$BUILD/app_macho_exec.production.aarch64"
+  "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.production.aarch64" --sandbox-policy-version \
+    | grep -F "APP_MACHO_EXEC_SANDBOX=seccomp-deny-default-v1" >/dev/null
+  if "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.production.aarch64" \
+      "$BUILD/minimal-app.macho" "Mini Smoke" 3 4 5 \
+      3>"$BUILD/production-direct-result.txt" \
+      >"$BUILD/production-direct-stdout.txt" 2>"$BUILD/production-direct-stderr.txt"; then
+    echo "FAIL: production helper accepted an unsandboxed direct invocation" >&2
+    exit 1
+  fi
+  if ! grep -E "production helper (could not verify its Linux capability sets|requires (a dropped, single-identity sandbox account|empty Linux capability sets|PR_SET_NO_NEW_PRIVS from its sandbox launcher|the sandbox parent-death signal|the configured hard and soft resource limits|an inherited root-supervisor launch socket))" \
+      "$BUILD/production-direct-stderr.txt" >/dev/null; then
+    cat "$BUILD/production-direct-stderr.txt" >&2
+    echo "FAIL: production helper did not report the expected sandbox guard" >&2
+    exit 1
+  fi
+  echo "AARCH64_PRODUCTION_HELPER_FAIL_CLOSED_OK unsandboxed direct invocation refused"
+  "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 -DOPEN_MINIS_QEMU_FIXTURE_ONLY=1 \
     "$HERE/app_macho_exec.c" -o "$BUILD/app_macho_exec.aarch64"
+  "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.aarch64" --sandbox-policy-version \
+    | grep -F "APP_MACHO_EXEC_SANDBOX=unsupported" >/dev/null
   "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.aarch64" \
     "$BUILD/minimal-app.macho" "Mini Smoke" 3 3>"$BUILD/app-result.txt"
   app_result=$(cat "$BUILD/app-result.txt")

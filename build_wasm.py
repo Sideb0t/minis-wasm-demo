@@ -29,7 +29,7 @@ if shutil.which(compiler):
     output = ROOT / "app_macho_exec"
     try:
         subprocess.run(
-            [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", str(source), "-o", str(output)],
+            [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-static", str(source), "-o", str(output)],
             check=True,
         )
     except subprocess.CalledProcessError as exc:

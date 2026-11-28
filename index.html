@@ -48,14 +48,9 @@
   </section>
 
   <section aria-labelledby="launch-heading">
-    <h2 id="launch-heading">Run a minimal iOS app</h2>
-    <p>This experimental path can call the entry point of a thin, unencrypted, dependency-free ARM64 device-iOS executable on Linux/AArch64. It does not provide Darwin, dyld, UIKit, app windows, signing checks, or general LiveContainer compatibility.</p>
-    <p class="warning"><strong>Only run an IPA you trust.</strong> Its code runs locally with the server user's permissions and is not sandboxed. Choose an app only if you intend to execute it.</p>
-    <p class="note">A same-origin check helps prevent remote websites from triggering a launch through your browser; it does not authenticate against other local processes.</p>
-    <input id="launch-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose a trusted iOS IPA to run">
-    <button id="launch-ipa" type="button">Run supported app</button>
-    <output id="launch-status" aria-live="polite">No app selected.</output>
-    <p class="note">This engine slice accepts only tiny dependency-free apps whose <code>LC_MAIN</code> entry returns directly. It can apply a narrow chained-dyld rebase subset (Mach-O up to 64 MiB); symbol binds, classic dyld streams, frameworks, dylibs, and Objective-C/Swift startup remain unsupported. The app's result is shown here; this does not create a native app window.</p>
+    <h2 id="launch-heading">Native app execution</h2>
+    <p class="warning"><strong>Disabled by default.</strong> This prototype does not launch uploaded IPA files from the web page. The HTTP endpoint stays fail-closed unless the host explicitly opts in and can establish every required OS isolation control.</p>
+    <p class="note">A same-origin check is only a browser CSRF mitigation; it does not authenticate another local process. Even with the opt-in flag, the server refuses execution if it cannot create private mount/network/IPC/UTS namespaces, a minimal chroot, a dedicated unprivileged identity, hard resource limits, <code>no_new_privs</code>, and the helper's deny-by-default seccomp filter. This is not LiveContainer or a general iOS runtime.</p>
   </section>
 
   <section aria-labelledby="wasm-heading">
@@ -72,9 +67,6 @@
     const ipaStatus = document.querySelector("#ipa-status");
     const ipaReport = document.querySelector("#ipa-report");
     const inspectButton = document.querySelector("#inspect-ipa");
-    const launchInput = document.querySelector("#launch-file");
-    const launchButton = document.querySelector("#launch-ipa");
-    const launchStatus = document.querySelector("#launch-status");
     const saveButton = document.querySelector("#save-result");
     const wasmStatus = document.querySelector("#wasm-status");
     let wasmResult = null;
@@ -115,46 +107,6 @@
         ipaStatus.textContent = `Inspection failed: ${error.message}`;
       } finally {
         inspectButton.disabled = false;
-      }
-    });
-
-    launchInput.addEventListener("change", () => {
-      const file = launchInput.files && launchInput.files[0];
-      launchStatus.textContent = file ? `${file.name} · ${formatBytes(file.size)} selected.` : "No app selected.";
-    });
-
-    launchButton.addEventListener("click", async () => {
-      const file = launchInput.files && launchInput.files[0];
-      if (!file) {
-        launchStatus.textContent = "Choose an IPA first.";
-        return;
-      }
-      if (file.size > 512 * 1024 * 1024) {
-        launchStatus.textContent = "This file is larger than the 512 MiB limit.";
-        return;
-      }
-      const accepted = window.confirm(
-        `Run ${file.name} locally? Its code will run with the server user's permissions and is not sandboxed. Only continue if you trust this IPA.`
-      );
-      if (!accepted) return;
-      launchButton.disabled = true;
-      launchStatus.textContent = "Validating and running the supported app subset locally…";
-      try {
-        const response = await fetch("/launch", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-IPA-Filename": encodeURIComponent(file.name)
-          },
-          body: file
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        launchStatus.textContent = `${data.app?.display_name || "App"} returned ${data.return_value}. ${data.execution_scope}`;
-      } catch (error) {
-        launchStatus.textContent = `App could not run: ${error.message}`;
-      } finally {
-        launchButton.disabled = false;
       }
     });
 

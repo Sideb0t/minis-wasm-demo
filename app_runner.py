@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Run a very small, dependency-free iOS ARM64 Mach-O app subset on Linux/AArch64.
-
-This is a development prototype, not an iOS compatibility runtime or sandbox.
-Only run apps you trust. The executable is streamed from the IPA to a temporary
-file, then removed; it is never extracted to the app directory.
-"""
+"""Run a tiny iOS ARM64 Mach-O subset only inside a fail-closed OS sandbox."""
 from __future__ import annotations
 
 import os
 import platform
 import re
+import socket
 import signal
 import subprocess
 import tempfile
@@ -19,9 +15,10 @@ from typing import Any
 
 from dyld_runtime import DyldRuntimeError, apply_chained_rebases_to_file
 from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
+from sandbox import get_execution_status, make_preexec_fn, stage_jail_files
 
 ROOT = Path(__file__).resolve().parent
-APP_EXECUTABLE = ROOT / "app_macho_exec"
+APP_EXECUTABLE = Path(os.environ.get("OPEN_MINIS_NATIVE_HELPER", str(ROOT / "app_macho_exec")))
 MAX_APP_MEMBERS = 50_000
 MAX_OUTPUT_BYTES = 64 * 1024
 APP_RUN_TIMEOUT_SECONDS = 5
@@ -75,21 +72,6 @@ def _check_supported_report(report: dict[str, Any]) -> tuple[str, str]:
     return executable_path, name or "iOS app"
 
 
-def _apply_process_limits() -> None:
-    """Limits accidental runaway behavior; this is not a security sandbox."""
-    try:
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        resource.setrlimit(resource.RLIMIT_CPU, (3, 4))
-        resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
-    except (ImportError, OSError, ValueError):
-        # The outer wall-clock timeout remains active where a limit is unavailable.
-        pass
-
-
 def _read_limited(file_obj: Any) -> str:
     file_obj.flush()
     file_obj.seek(0)
@@ -100,13 +82,10 @@ def _read_limited(file_obj: Any) -> str:
 
 
 def run_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -> dict[str, Any]:
-    """Run the constrained supported subset of a user-selected IPA.
-
-    Arbitrary code execution is intentional here, but code runs with the local
-    server user's privileges. The browser UI requires explicit confirmation,
-    and the HTTP route applies a same-origin check to reduce cross-site launch
-    requests. That check is not authentication against other local processes.
-    """
+    """Run only when every mandatory sandbox preflight and child setup succeeds."""
+    sandbox_status = get_execution_status(APP_EXECUTABLE)
+    if not sandbox_status.available:
+        raise AppExecutionUnavailable(sandbox_status.reason)
     machine = platform.machine().lower()
     if machine not in ("aarch64", "arm64"):
         raise AppExecutionUnavailable("Execution requires the target itself to be Linux/AArch64; x86_64 QEMU tests are not an iOS runtime.")
@@ -134,10 +113,10 @@ def run_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -
             member = matching[0]
             if member.file_size <= 0 or member.file_size > MAX_IPA_BYTES:
                 raise AppExecutionError("The main app executable is empty or exceeds the 512 MiB size limit.")
-            with tempfile.TemporaryDirectory(prefix="open-minis-app-") as directory:
-                image_path = Path(directory) / "app.macho"
+            with tempfile.TemporaryDirectory(prefix="open-minis-app-source-") as source_directory:
+                source_image = Path(source_directory) / "app.macho"
                 written = 0
-                with archive.open(member, "r") as source, image_path.open("xb") as target:
+                with archive.open(member, "r") as source, source_image.open("xb") as target:
                     while True:
                         block = source.read(64 * 1024)
                         if not block:
@@ -151,57 +130,86 @@ def run_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -
                 chained_records = fixups.get("chained", [])
                 if any(item.get("size_bytes", 0) for item in chained_records):
                     try:
-                        apply_chained_rebases_to_file(image_path)
+                        apply_chained_rebases_to_file(source_image)
                     except DyldRuntimeError as exc:
                         raise AppExecutionError(f"Unsupported chained dyld fixups: {exc}") from exc
-                image_path.chmod(0o500)
 
-                command = [str(APP_EXECUTABLE), str(image_path), app_name]
-                environment = {"PATH": os.defpath, "LC_ALL": "C"}
-                with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file, \
-                     tempfile.TemporaryFile() as result_file:
-                    command.append(str(result_file.fileno()))
+                with tempfile.TemporaryDirectory(prefix="open-minis-jail-") as jail_directory:
                     try:
-                        process = subprocess.Popen(
-                            command,
-                            stdin=subprocess.DEVNULL,
-                            stdout=stdout_file,
-                            stderr=stderr_file,
-                            cwd=directory,
-                            env=environment,
-                            close_fds=True,
-                            pass_fds=(result_file.fileno(),),
-                            start_new_session=True,
-                            preexec_fn=_apply_process_limits,
+                        stage_jail_files(
+                            APP_EXECUTABLE,
+                            source_image,
+                            jail_directory,
+                            sandbox_status.uid,
+                            sandbox_status.gid,
                         )
                     except OSError as exc:
-                        raise AppExecutionUnavailable(f"Could not start the native app executor: {exc}") from exc
-                    try:
-                        return_code = process.wait(timeout=APP_RUN_TIMEOUT_SECONDS)
-                    except subprocess.TimeoutExpired as exc:
+                        raise AppExecutionUnavailable(f"Could not stage the read-only native jail: {exc}") from exc
+                    command = ["/app_macho_exec", "/app.macho", app_name]
+                    environment = {"LC_ALL": "C"}
+                    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file, \
+                         tempfile.TemporaryFile() as result_file:
+                        supervisor_socket = launch_socket = None
+                        jail_root_fd = None
                         try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        process.wait()
-                        raise AppExecutionError("The app did not return within the 5-second execution limit.") from exc
-                    stdout = _read_limited(stdout_file)
-                    stderr = _read_limited(stderr_file)
-                    result_channel = _read_limited(result_file)
+                            supervisor_socket, launch_socket = socket.socketpair(
+                                socket.AF_UNIX, socket.SOCK_SEQPACKET
+                            )
+                            jail_root_fd = os.open(jail_directory, os.O_RDONLY | os.O_DIRECTORY)
+                            command.extend((
+                                str(result_file.fileno()), str(launch_socket.fileno()), str(jail_root_fd)
+                            ))
+                            process = subprocess.Popen(
+                                command,
+                                stdin=subprocess.DEVNULL,
+                                stdout=stdout_file,
+                                stderr=stderr_file,
+                                env=environment,
+                                close_fds=True,
+                                pass_fds=(result_file.fileno(), launch_socket.fileno(), jail_root_fd),
+                                start_new_session=True,
+                                preexec_fn=make_preexec_fn(
+                                    jail_directory, sandbox_status.uid, sandbox_status.gid
+                                ),
+                            )
+                            launch_socket.close()
+                            try:
+                                return_code = process.wait(timeout=APP_RUN_TIMEOUT_SECONDS)
+                            except subprocess.TimeoutExpired as exc:
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                                process.wait()
+                                raise AppExecutionError("The app did not return within the 5-second execution limit.") from exc
+                        except AppExecutionError:
+                            raise
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            raise AppExecutionUnavailable(f"Native sandbox setup or helper start failed closed: {exc}") from exc
+                        finally:
+                            if launch_socket is not None:
+                                launch_socket.close()
+                            if supervisor_socket is not None:
+                                supervisor_socket.close()
+                            if jail_root_fd is not None:
+                                os.close(jail_root_fd)
+                        stdout = _read_limited(stdout_file)
+                        stderr = _read_limited(stderr_file)
+                        result_channel = _read_limited(result_file)
 
-                if return_code != 0:
-                    detail = stderr.strip() or f"native executor exited with status {return_code}"
-                    raise AppExecutionError(detail)
-                match = re.fullmatch(r"MACHO_APP_EXECUTED return=(-?\d+)\n?", result_channel)
-                if not match:
-                    raise AppExecutionError("The native executor returned without a recognized app result.")
-                return {
-                    "app": report["app"],
-                    "return_value": int(match.group(1)),
-                    "stdout": stdout.strip(),
-                    "stderr": stderr.strip(),
-                    "execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; no Darwin or UIKit",
-                }
+                    if return_code != 0:
+                        detail = stderr.strip() or f"native executor exited with status {return_code}"
+                        raise AppExecutionError(detail)
+                    match = re.fullmatch(r"MACHO_APP_EXECUTED return=(-?\d+)\n?", result_channel)
+                    if not match:
+                        raise AppExecutionError("The native executor returned without a recognized app result.")
+                    return {
+                        "app": report["app"],
+                        "return_value": int(match.group(1)),
+                        "stdout": stdout.strip(),
+                        "stderr": stderr.strip(),
+                        "execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; Linux chroot, unprivileged UID, resource limits, and deny-by-default seccomp; no Darwin or UIKit",
+                    }
     except AppExecutionError:
         raise
     except (OSError, zipfile.BadZipFile, RuntimeError) as exc:

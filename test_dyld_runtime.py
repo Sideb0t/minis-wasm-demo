@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import os
 import tempfile
 import unittest
 import zipfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from app_runner import run_ipa
 from dyld_runtime import DyldRuntimeError, apply_chained_rebases
+from sandbox import ExecutionStatus
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "prototype" / "macho-smoke"
 sys.path.insert(0, str(FIXTURE_DIR))
@@ -127,17 +129,36 @@ class ChainedRebaseRuntimeTests(unittest.TestCase):
                     target.writestr(name, payload)
 
             helper = root / "inspect-prepared-image"
-            helper.write_text(
-                f"#!{sys.executable}\n"
-                "import os, struct, sys\n"
-                "image = open(sys.argv[1], 'rb').read()\n"
-                f"assert struct.unpack_from('<Q', image, {DATA_FILEOFF})[0] == {IMAGE_BASE + 0x1200}\n"
-                f"assert struct.unpack_from('<II', image, {FIXUPS_COMMAND_OFFSET + 8}) == (0, 0)\n"
-                "os.write(int(sys.argv[3]), b'MACHO_APP_EXECUTED return=42\\n')\n",
-                encoding="utf-8",
-            )
+            helper.write_text("test-only fake helper\n", encoding="utf-8")
             helper.chmod(0o755)
-            with patch("app_runner.platform.machine", return_value="aarch64"), \
+
+            class FakeProcess:
+                pid = 12345
+
+                @staticmethod
+                def wait(timeout=None):
+                    return 0
+
+            staged = {}
+            real_stage = __import__("sandbox").stage_jail_files
+
+            def stage_and_inspect(helper_path, image_path, jail_root, uid, gid):
+                staged["root"] = Path(jail_root)
+                return real_stage(helper_path, image_path, jail_root, uid, gid)
+
+            def fake_popen(command, **kwargs):
+                image = (staged["root"] / "app.macho").read_bytes()
+                self.assertEqual(struct.unpack_from("<Q", image, DATA_FILEOFF)[0], IMAGE_BASE + 0x1200)
+                self.assertEqual(struct.unpack_from("<II", image, FIXUPS_COMMAND_OFFSET + 8), (0, 0))
+                os.write(kwargs["pass_fds"][0], b"MACHO_APP_EXECUTED return=42\n")
+                return FakeProcess()
+
+            status = ExecutionStatus(True, "preflight passed", os.getuid(), os.getgid())
+            with patch("app_runner.get_execution_status", return_value=status), \
+                 patch("app_runner.platform.machine", return_value="aarch64"), \
+                 patch("app_runner.make_preexec_fn", return_value=lambda: None), \
+                 patch("app_runner.stage_jail_files", side_effect=stage_and_inspect), \
+                 patch("app_runner.subprocess.Popen", side_effect=fake_popen), \
                  patch("app_runner.APP_EXECUTABLE", helper):
                 result = run_ipa(ipa_path, "chained-rebase.ipa")
 
