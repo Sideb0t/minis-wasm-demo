@@ -12,6 +12,7 @@ import json
 import os
 import posixpath
 import plistlib
+import stat
 import struct
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -496,6 +497,9 @@ def _validate_archive(infos: list[zipfile.ZipInfo]) -> None:
     expanded_total = 0
     for info in infos:
         name = info.filename
+        unix_mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(unix_mode):
+            raise AnalysisError("IPA contains a symbolic-link archive entry.")
         encoded_name = name.encode("utf-8", "surrogatepass")
         if (
             not name
@@ -679,6 +683,118 @@ def _sha256_stream(source: BinaryIO) -> str:
     return digest.hexdigest()
 
 
+def _stage_supported_dylib(
+    archive: zipfile.ZipFile,
+    members: dict[str, zipfile.ZipInfo],
+    duplicates: set[str],
+    app_root: str,
+    main_binary: dict[str, Any],
+    binary_inventory: list[dict[str, Any]],
+    target: BinaryIO,
+) -> dict[str, Any] | None:
+    """Copy only the single constrained in-bundle dylib selected by the main image."""
+    main_slices = main_binary.get("architectures") or []
+    if len(main_slices) != 1 or main_slices[0].get("architecture") != "arm64":
+        raise AnalysisError("Dylib staging accepts only a thin ARM64 main executable.")
+    main_slice = main_slices[0]
+    dependencies = main_slice.get("dependencies") or []
+    if not dependencies:
+        return None
+    if len(dependencies) != 1 or dependencies[0].get("kind") != "load":
+        raise AnalysisError("Dylib staging accepts exactly one regular LC_LOAD_DYLIB dependency.")
+    install_name = dependencies[0].get("install_name")
+    rpaths = main_slice.get("rpaths") or []
+    if rpaths != ["@executable_path/Frameworks"]:
+        raise AnalysisError("The single dylib requires exactly @executable_path/Frameworks as its run path.")
+    prefix = "@rpath/"
+    if not isinstance(install_name, str) or not install_name.startswith(prefix):
+        raise AnalysisError("The single dylib dependency must use the @rpath install-name form.")
+    filename = install_name[len(prefix):]
+    if (
+        not filename.startswith("lib")
+        or not filename.endswith(".dylib")
+        or PurePosixPath(filename).name != filename
+        or filename in (".", "..")
+        or "\\" in filename
+        or "\x00" in filename
+    ):
+        raise AnalysisError("The dylib install name must identify one safe lib*.dylib filename.")
+
+    expected_path = f"{app_root}/Frameworks/{filename}"
+    if expected_path in duplicates:
+        raise AnalysisError("The expected bundled dylib path is duplicated in the IPA.")
+    info = members.get(expected_path)
+    if info is None:
+        raise AnalysisError("The single dylib dependency is missing from the expected app Frameworks path.")
+    if info.file_size <= 0 or info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+        raise AnalysisError("The bundled dylib is empty or exceeds the archive-entry size limit.")
+
+    matching_inventory = [item for item in binary_inventory if item.get("executable_path") == expected_path]
+    if len(matching_inventory) != 1:
+        raise AnalysisError("The expected bundled dylib could not be uniquely inspected.")
+    binary = matching_inventory[0].get("binary")
+    slices = binary.get("architectures") if isinstance(binary, dict) else None
+    if (
+        not isinstance(binary, dict)
+        or binary.get("format") != "Mach-O"
+        or binary.get("universal") is True
+        or not isinstance(slices, list)
+        or len(slices) != 1
+    ):
+        raise AnalysisError("The bundled dependency must be one thin Mach-O image.")
+    dylib_slice = slices[0]
+    if (
+        dylib_slice.get("architecture") != "arm64"
+        or dylib_slice.get("bits") != 64
+        or dylib_slice.get("file_type") != "dylib"
+        or dylib_slice.get("platform") not in ("iOS", "iOS (legacy version command)")
+        or dylib_slice.get("encrypted") is True
+        or dylib_slice.get("dylib_id") != install_name
+        or dylib_slice.get("dependencies")
+    ):
+        raise AnalysisError("The bundled MH_DYLIB must be unencrypted device-arm64 with the matching install ID and no dependencies.")
+    fixups = main_slice.get("dyld_fixups") or {}
+    if len(fixups.get("chained", [])) != 1 or not fixups["chained"][0].get("size_bytes", 0):
+        raise AnalysisError("The single-dylib path requires one non-empty chained-fixups command.")
+    if any(
+        record.get(kind, {}).get("size_bytes", 0)
+        for record in fixups.get("classic_dyld_info", [])
+        for kind in ("rebase", "bind", "weak_bind", "lazy_bind")
+    ):
+        raise AnalysisError("Classic dyld streams are not supported for the single-dylib path.")
+
+    dylib_paths = {
+        item.get("executable_path")
+        for item in binary_inventory
+        for item_slice in ((item.get("binary") or {}).get("architectures") or [])
+        if item_slice.get("file_type") == "dylib"
+    }
+    if dylib_paths != {expected_path}:
+        raise AnalysisError("The supported IPA must contain exactly one inspected MH_DYLIB image.")
+
+    digest = hashlib.sha256()
+    written = 0
+    with archive.open(info, "r") as source:
+        while True:
+            block = source.read(64 * 1024)
+            if not block:
+                break
+            written += len(block)
+            if written > MAX_ARCHIVE_ENTRY_BYTES or written > info.file_size:
+                raise AnalysisError("The decompressed dylib exceeds its declared safety limit.")
+            target.write(block)
+            digest.update(block)
+    if written != info.file_size:
+        raise AnalysisError("The bundled dylib was truncated while reading the IPA.")
+    target.flush()
+    return {
+        "path": expected_path,
+        "install_name": install_name,
+        "architecture": "arm64",
+        "size_bytes": written,
+        "sha256": digest.hexdigest(),
+        "staging_scope": "one thin device-arm64 MH_DYLIB; the native helper must still validate the ordinal-1 regular export",
+    }
 def _to_jsonable(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
@@ -693,8 +809,9 @@ def analyze_ipa(
     path: str | os.PathLike[str] | BinaryIO,
     display_filename: str | None = None,
     extract_main_to: BinaryIO | None = None,
+    extract_dylib_to: BinaryIO | None = None,
 ) -> dict[str, Any]:
-    """Return a report; optionally stream only the selected executable to a worker-owned fd."""
+    """Inspect an IPA and optionally stream its main image and one permitted dylib to worker-owned fds."""
     is_stream = hasattr(path, "read") and hasattr(path, "seek")
     ipa_path = None if is_stream else Path(path)
     archive_source: Any = path if is_stream else ipa_path
@@ -877,10 +994,9 @@ def analyze_ipa(
                         "An iOS app is a Mach-O program built for Apple's Darwin/iOS runtime. "
                         "An ARM64 CPU match does not provide iOS system frameworks such as UIKit, "
                         "Apple's process services, or iOS signing/runtime behavior. A separate "
-                        "experimental runner can call LC_MAIN only for thin, unencrypted ARM64 "
-                        "device-iOS executables with no dylib dependencies; it applies only a "
-                        "narrow chained-rebase subset and rejects symbol binds and classic dyld "
-                        "streams. It is not a full iOS runtime and does not display a normal app UI."
+                        "experimental runner can call LC_MAIN only for a thin, unencrypted ARM64 "
+                        "device-iOS executable with no dynamic dependency or one explicitly staged "
+                        "MH_DYLIB subset. It is not a full iOS runtime and does not display a normal app UI."
                     ),
                     "next_step": (
                         "Use Run supported app only for its constrained dependency-free subset on Linux/AArch64. "
@@ -909,6 +1025,19 @@ def analyze_ipa(
                 if written != executable_info.file_size:
                     raise AnalysisError("The app executable was truncated while reading the IPA.")
                 extract_main_to.flush()
+            if extract_dylib_to is not None:
+                extract_dylib_to.seek(0)
+                extract_dylib_to.truncate(0)
+                staged_dylib = _stage_supported_dylib(
+                    archive,
+                    members,
+                    duplicates,
+                    app_root,
+                    app_binary if isinstance(app_binary, dict) else {},
+                    binary_inventory,
+                    extract_dylib_to,
+                )
+                report["execution_artifacts"] = {"dylib": staged_dylib}
             return report
     except AnalysisError:
         raise

@@ -5,9 +5,10 @@
  * arm64-all iOS executable at preferred VM addresses and supports either the
  * dependency-free path or one explicitly supplied MH_DYLIB with one bounded
  * chained bind. It refuses all other dependencies/fixups and encrypted images,
- * then calls LC_MAIN as a C main(argc, argv, envp, apple) entry. The IPA runner
- * does not yet extract or stage that dylib path, so arbitrary IPA execution
- * remains fail-closed. App code runs only on Linux/AArch64; other hosts refuse.
+ * then calls LC_MAIN as a C main(argc, argv, envp, apple) entry. The supervisor
+ * may stage only one worker-validated dylib at a fixed jail path; the production
+ * /launch route remains disabled pending physical Minis sandbox validation.
+ * App code runs only on Linux/AArch64; other hosts refuse.
  *
  * Production invocation is supported only through app_runner.py's chroot,
  * unprivileged-UID, namespace, resource-limit, and no_new_privs setup. This
@@ -65,6 +66,7 @@
 #define LC_REEXPORT_DYLIB 0x8000001fu
 #define LC_LAZY_LOAD_DYLIB 0x20u
 #define LC_LOAD_UPWARD_DYLIB 0x80000023u
+#define LC_RPATH 0x8000001cu
 #define LC_DYLD_INFO 0x22u
 #define LC_DYLD_INFO_ONLY 0x80000022u
 #define LC_DYLD_EXPORTS_TRIE 0x80000033u
@@ -107,6 +109,7 @@ typedef struct {
     uint32_t file_type;
     char dependency[MAX_DYLIB_NAME_BYTES + 1u];
     char install_name[MAX_DYLIB_NAME_BYTES + 1u];
+    char run_path[MAX_DYLIB_NAME_BYTES + 1u];
     uint64_t fixups_offset;
     uint32_t fixups_size;
     uint64_t exports_offset;
@@ -203,6 +206,24 @@ static int copy_command_name(const uint8_t *cmd, uint32_t command_size,
     return 0;
 }
 
+static int copy_rpath(const uint8_t *cmd, uint32_t command_size,
+                      char out[MAX_DYLIB_NAME_BYTES + 1u]) {
+    if (command_size < 12u)
+        return -1;
+    uint32_t path_offset = rd32(cmd + 8);
+    if (path_offset < 12u || path_offset >= command_size)
+        return -1;
+    size_t available = command_size - path_offset;
+    const uint8_t *path = cmd + path_offset;
+    const uint8_t *end = memchr(path, 0, available);
+    if (!end || end == path || (size_t)(end - path) > MAX_DYLIB_NAME_BYTES)
+        return -1;
+    size_t length = (size_t)(end - path);
+    memcpy(out, path, length);
+    out[length] = '\0';
+    return 0;
+}
+
 static int parse_image(const uint8_t *image, size_t length, uint32_t expected_type,
                        image_info *info, const char **reason_out) {
     memset(info, 0, sizeof(*info));
@@ -232,6 +253,7 @@ static int parse_image(const uint8_t *image, size_t length, uint32_t expected_ty
     unsigned main_count = 0;
     unsigned dependency_count = 0;
     unsigned install_name_count = 0;
+    unsigned rpath_count = 0;
     unsigned fixups_count = 0;
     unsigned exports_count = 0;
     unsigned platform_count = 0;
@@ -301,6 +323,13 @@ static int parse_image(const uint8_t *image, size_t length, uint32_t expected_ty
             if (expected_type != MH_EXECUTE || dependency_count++ ||
                 copy_command_name(cmd, command_size, info->dependency) != 0) {
                 *reason_out = "only one bounded regular dylib dependency is supported";
+                return -1;
+            }
+        } else if (command == LC_RPATH) {
+            if (expected_type != MH_EXECUTE || rpath_count++ ||
+                copy_rpath(cmd, command_size, info->run_path) != 0 ||
+                strcmp(info->run_path, "@executable_path/Frameworks") != 0) {
+                *reason_out = "only the exact bundled @executable_path/Frameworks run path is supported";
                 return -1;
             }
         } else if (command == LC_ID_DYLIB) {
@@ -377,7 +406,9 @@ static int parse_image(const uint8_t *image, size_t length, uint32_t expected_ty
     }
     if (command_at != command_end || segment_count == 0 ||
         (expected_type == MH_EXECUTE && (main_count != 1 || install_name_count != 0 ||
-                                         exports_count != 0)) ||
+                                         exports_count != 0 ||
+                                         (dependency_count == 1 && rpath_count != 1) ||
+                                         (dependency_count == 0 && rpath_count != 0))) ||
         (expected_type == MH_DYLIB && (main_count != 0 || dependency_count != 0 ||
                                        install_name_count != 1 || exports_count != 1 ||
                                        info->fixups_size != 0))) {

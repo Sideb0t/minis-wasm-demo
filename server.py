@@ -47,6 +47,7 @@ def _early_root_supervisor_gate():
         "server.py", "app_runner.py", "sandbox.py", "ipa_analyzer.py",
         "ipa_worker.py", "ipa_worker_client.py", "ipa_limits.py",
         "dependency_graph.py", "dyld_exports.py", "dyld_runtime.py", "dyld_chained.py",
+        "dyld_loader_model.py", "dyld_symbol_resolver.py",
     )
     if not trusted_path(sys.executable, allow_symlink=True) or not all(
         trusted_path(os.path.join(project_root, name)) for name in required_sources
@@ -81,6 +82,9 @@ ROOT = Path(__file__).resolve().parent
 MAX_BODY = 32
 UPLOAD_CHUNK_BYTES = 64 * 1024
 UPLOAD_TIMEOUT_SECONDS = 60
+# Deliberately not environment-overridable: no physical Minis sandbox preflight
+# has been confirmed, so the production upload/launch route stays unavailable.
+NATIVE_LAUNCH_CONFIRMED_ON_MINIS = False
 
 
 class DemoHandler(BaseHTTPRequestHandler):
@@ -181,6 +185,11 @@ class DemoHandler(BaseHTTPRequestHandler):
         fetch_site = self.headers.get("Sec-Fetch-Site")
         if not same_origin or (fetch_site and fetch_site != "same-origin"):
             self._json(403, {"error": "App launch accepts only same-origin requests from this local page."})
+            return
+        if not NATIVE_LAUNCH_CONFIRMED_ON_MINIS:
+            self._json(501, {
+                "error": "Native launch is disabled until the sandbox preflight is confirmed on a physical Minis device."
+            })
             return
         execution_status = get_execution_status(APP_EXECUTABLE)
         if not execution_status.available:

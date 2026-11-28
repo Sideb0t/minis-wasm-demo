@@ -46,7 +46,7 @@ class AppRunnerValidationTests(unittest.TestCase):
     def test_rejects_dynamic_dependencies(self):
         slice_info = self.report["components"]["bundle_details"][0]["binary"]["architectures"][0]
         slice_info["dependencies"] = [{"install_name": "/System/Library/Frameworks/UIKit.framework/UIKit"}]
-        with self.assertRaisesRegex(AppExecutionError, "does not load dylibs"):
+        with self.assertRaisesRegex(AppExecutionError, "Only one regular bundled MH_DYLIB"):
             _check_supported_report(self.report)
 
     def test_accepts_chained_fixups_for_the_rebase_only_runtime(self):
@@ -90,7 +90,8 @@ class AppRunnerValidationTests(unittest.TestCase):
             os.write(kwargs["pass_fds"][0], b"MACHO_APP_EXECUTED return=42\n")
             return FakeProcess()
 
-        def fake_worker(_path, display_filename=None, extract_main_to=None, worker_status=None):
+        def fake_worker(_path, display_filename=None, extract_main_to=None,
+                        extract_dylib_to=None, worker_status=None):
             with zipfile.ZipFile(self.ipa_path, "r") as archive:
                 extract_main_to.write(archive.read("Payload/MiniSmoke.app/MiniSmoke"))
             return copy.deepcopy(self.report)

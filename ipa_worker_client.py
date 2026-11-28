@@ -6,6 +6,7 @@ never imports the ZIP/Mach-O parser or examines IPA bytes itself.
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import signal
 import stat
@@ -50,6 +51,7 @@ def analyze_ipa_in_worker(
     path: str | os.PathLike[str],
     display_filename: str | None = None,
     extract_main_to: BinaryIO | None = None,
+    extract_dylib_to: BinaryIO | None = None,
     *,
     worker_status: ExecutionStatus | None = None,
 ) -> dict[str, Any]:
@@ -93,6 +95,20 @@ def analyze_ipa_in_worker(
             extract_main_to.truncate(0)
             pass_fds.append(extract_fd)
             command.extend(("--extract-fd", str(extract_fd)))
+        if extract_dylib_to is not None:
+            dylib_fd = extract_dylib_to.fileno()
+            if dylib_fd in pass_fds:
+                raise IPAWorkerError("Worker output descriptors must be distinct.")
+            dylib_stat = os.fstat(dylib_fd)
+            dylib_flags = fcntl.fcntl(dylib_fd, fcntl.F_GETFL)
+            if not stat.S_ISREG(dylib_stat.st_mode):
+                raise IPAWorkerError("The dylib extraction target must be a regular temporary file.")
+            if (dylib_flags & os.O_ACCMODE) == os.O_RDONLY:
+                raise IPAWorkerError("The dylib extraction target is read-only.")
+            extract_dylib_to.seek(0)
+            extract_dylib_to.truncate(0)
+            pass_fds.append(dylib_fd)
+            command.extend(("--dylib-fd", str(dylib_fd)))
 
         with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
             try:
@@ -142,6 +158,24 @@ def analyze_ipa_in_worker(
             if extracted_size <= 0 or extracted_size > MAX_ARCHIVE_ENTRY_BYTES:
                 raise IPAWorkerError("The worker returned an empty or oversized main executable.")
             extract_main_to.seek(0)
+        if extract_dylib_to is not None:
+            dylib_size = os.fstat(extract_dylib_to.fileno()).st_size
+            artifacts = report.get("execution_artifacts") or {}
+            staged = artifacts.get("dylib")
+            if staged is None:
+                if dylib_size != 0:
+                    raise IPAWorkerError("The worker returned unreported dylib bytes.")
+            elif (
+                not isinstance(staged, dict)
+                or not isinstance(staged.get("size_bytes"), int)
+                or staged["size_bytes"] <= 0
+                or staged["size_bytes"] > MAX_ARCHIVE_ENTRY_BYTES
+                or staged["size_bytes"] != dylib_size
+                or not isinstance(staged.get("sha256"), str)
+                or len(staged["sha256"]) != 64
+            ):
+                raise IPAWorkerError("The worker returned an invalid or oversized staged dylib.")
+            extract_dylib_to.seek(0)
         return report
     finally:
         if input_fd is not None:

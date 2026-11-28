@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import platform
 import re
+import hashlib
+import stat
 import socket
 import signal
 import subprocess
@@ -21,6 +23,7 @@ APP_EXECUTABLE = Path(os.environ.get("OPEN_MINIS_NATIVE_HELPER", str(ROOT / "app
 RUNNER_POPEN = subprocess.Popen
 MAX_OUTPUT_BYTES = 64 * 1024
 APP_RUN_TIMEOUT_SECONDS = 5
+SUPPORTED_DYLIB_RPATH = "@executable_path/Frameworks"
 
 
 class AppExecutionError(ValueError):
@@ -48,8 +51,44 @@ def _check_supported_report(report: dict[str, Any]) -> tuple[str, str]:
     slice_info = (bundles[0]["binary"].get("architectures") or [None])[0]
     if not isinstance(slice_info, dict) or slice_info.get("file_type") != "executable":
         raise AppExecutionError("The app's main binary is not an MH_EXECUTE executable.")
-    if slice_info.get("dependencies"):
-        raise AppExecutionError("This prototype does not load dylibs or system frameworks; the app must have no dynamic dependencies.")
+    dependencies = slice_info.get("dependencies") or []
+    artifact = (report.get("execution_artifacts") or {}).get("dylib")
+    if not dependencies:
+        if artifact is not None:
+            raise AppExecutionError("The worker returned a dylib that the main executable does not request.")
+    else:
+        if len(dependencies) != 1 or dependencies[0].get("kind") != "load":
+            raise AppExecutionError("Only one regular bundled MH_DYLIB dependency is supported.")
+        if not isinstance(artifact, dict):
+            raise AppExecutionError("The single bundled MH_DYLIB was not staged by the isolated worker.")
+        install_name = dependencies[0].get("install_name")
+        dylib_path = artifact.get("path")
+        bundle_root = bundles[0].get("bundle_path")
+        dylib_name = install_name[len("@rpath/"):] if isinstance(install_name, str) and install_name.startswith("@rpath/") else ""
+        expected_path = f"{bundle_root}/Frameworks/{dylib_name}" if isinstance(bundle_root, str) else ""
+        if (
+            not dylib_name.startswith("lib")
+            or not dylib_name.endswith(".dylib")
+            or PurePosixPath(dylib_name).name != dylib_name
+            or dylib_path != expected_path
+            or artifact.get("install_name") != install_name
+            or artifact.get("architecture") != "arm64"
+            or not isinstance(artifact.get("size_bytes"), int)
+            or artifact["size_bytes"] <= 0
+            or not isinstance(artifact.get("sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]) is None
+            or slice_info.get("rpaths") != [SUPPORTED_DYLIB_RPATH]
+        ):
+            raise AppExecutionError("The staged dylib does not match the exact app Frameworks path, @rpath install ID, and arm64 contract.")
+        fixups = slice_info.get("dyld_fixups") or {}
+        if len(fixups.get("chained", [])) != 1 or not fixups["chained"][0].get("size_bytes", 0):
+            raise AppExecutionError("The single-dylib path requires one non-empty chained-fixups command.")
+        if any(
+            record.get(kind, {}).get("size_bytes", 0)
+            for record in fixups.get("classic_dyld_info", [])
+            for kind in ("rebase", "bind", "weak_bind", "lazy_bind")
+        ):
+            raise AppExecutionError("Classic dyld streams are not integrated into the executor.")
 
     fixups = slice_info.get("dyld_fixups") or {}
     if len(fixups.get("chained", [])) > 1:
@@ -80,6 +119,26 @@ def _read_limited(file_obj: Any) -> str:
     return payload.decode("utf-8", "replace")
 
 
+def _verify_staged_dylib(report: dict[str, Any], path: Path) -> bool:
+    artifact = (report.get("execution_artifacts") or {}).get("dylib")
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise AppExecutionError("The worker dylib output is not a regular file.")
+    if artifact is None:
+        if metadata.st_size != 0:
+            raise AppExecutionError("The worker returned dylib bytes without staging metadata.")
+        return False
+    if metadata.st_size != artifact.get("size_bytes"):
+        raise AppExecutionError("The staged dylib size differs from the isolated worker report.")
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != artifact.get("sha256"):
+        raise AppExecutionError("The staged dylib hash differs from the isolated worker report.")
+    return True
+
+
 def run_ipa(
     path: str | os.PathLike[str],
     display_filename: str | None = None,
@@ -98,34 +157,47 @@ def run_ipa(
     try:
         with tempfile.TemporaryDirectory(prefix="open-minis-app-source-") as source_directory:
             source_image = Path(source_directory) / "app.macho"
+            source_dylib = Path(source_directory) / "embedded.dylib"
             with source_image.open("w+b") as image_file:
-                os.chown(source_image, sandbox_status.uid, sandbox_status.gid)
-                try:
-                    report = analyze_ipa_in_worker(
-                        path,
-                        display_filename=display_filename,
-                        extract_main_to=image_file,
-                        worker_status=worker_status,
-                    )
-                except IPAWorkerUnavailable as exc:
-                    raise AppExecutionUnavailable(str(exc)) from exc
-                except IPAWorkerError as exc:
-                    raise AppExecutionError(str(exc)) from exc
+                with source_dylib.open("w+b") as dylib_file:
+                    os.chown(source_image, sandbox_status.uid, sandbox_status.gid)
+                    os.chown(source_dylib, sandbox_status.uid, sandbox_status.gid)
+                    try:
+                        report = analyze_ipa_in_worker(
+                            path,
+                            display_filename=display_filename,
+                            extract_main_to=image_file,
+                            extract_dylib_to=dylib_file,
+                            worker_status=worker_status,
+                        )
+                    except IPAWorkerUnavailable as exc:
+                        raise AppExecutionUnavailable(str(exc)) from exc
+                    except IPAWorkerError as exc:
+                        raise AppExecutionError(str(exc)) from exc
+                    dylib_file.flush()
             source_image.chmod(0o500)
+            source_dylib.chmod(0o500)
             _executable_path, app_name = _check_supported_report(report)
+            has_dylib = _verify_staged_dylib(report, source_dylib)
 
             with tempfile.TemporaryDirectory(prefix="open-minis-jail-") as jail_directory:
                 try:
-                    stage_jail_files(
+                    stage_args = (
                         APP_EXECUTABLE,
                         source_image,
                         jail_directory,
                         sandbox_status.uid,
                         sandbox_status.gid,
                     )
+                    if has_dylib:
+                        stage_jail_files(*stage_args, source_dylib)
+                    else:
+                        stage_jail_files(*stage_args)
                 except OSError as exc:
                     raise AppExecutionUnavailable(f"Could not stage the read-only native jail: {exc}") from exc
                 command = ["/app_macho_exec", "/app.macho", app_name]
+                if has_dylib:
+                    command.append("/embedded.dylib")
                 environment = {"LC_ALL": "C"}
                 with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file, \
                      tempfile.TemporaryFile() as result_file:
@@ -188,7 +260,7 @@ def run_ipa(
                     "return_value": int(match.group(1)),
                     "stdout": stdout.strip(),
                     "stderr": stderr.strip(),
-                    "execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; IPA parsing in an unprivileged worker; Linux chroot, unprivileged UID, resource limits, and deny-by-default seccomp; no Darwin or UIKit",
+                    "execution_scope": "thin ARM64 device-iOS MH_EXECUTE with no dependency or one explicitly staged MH_DYLIB; one constrained ordinal-1 regular export only; Linux jail and deny-by-default seccomp; no Darwin or UIKit; synthetic support is not general iOS app compatibility",
                 }
     except AppExecutionError:
         raise

@@ -146,7 +146,7 @@ class LocalServerTests(unittest.TestCase):
         mock_temp.assert_not_called()
         mock_worker.assert_not_called()
 
-    def test_launch_is_disabled_for_a_direct_local_request_before_reading_upload(self):
+    def test_launch_is_disabled_until_physical_minis_preflight_even_with_opt_in(self):
         request = urllib.request.Request(
             self.base + "/launch",
             data=b"not an IPA",
@@ -159,14 +159,16 @@ class LocalServerTests(unittest.TestCase):
             },
             method="POST",
         )
-        with patch("server.get_execution_status", return_value=ExecutionStatus(
-            False, "Native execution is disabled by default."
-        )), patch("server.run_ipa") as mock_run, \
+        with patch.dict(os.environ, {"OPEN_MINIS_ENABLE_NATIVE_EXECUTION": "1"}), \
+             patch("server.get_execution_status", return_value=ExecutionStatus(
+                 True, "mock preflight passed", 65534, 65534
+             )) as mock_status, patch("server.run_ipa") as mock_run, \
              patch("server.tempfile.NamedTemporaryFile") as mock_temp:
             with self.assertRaises(urllib.error.HTTPError) as context:
                 urllib.request.urlopen(request, timeout=5)
         self.assertEqual(context.exception.code, 501)
-        self.assertIn("disabled by default", json.load(context.exception)["error"])
+        self.assertIn("physical Minis", json.load(context.exception)["error"])
+        mock_status.assert_not_called()
         mock_run.assert_not_called()
         mock_temp.assert_not_called()
 
@@ -185,8 +187,7 @@ class LocalServerTests(unittest.TestCase):
             urllib.request.urlopen(request, timeout=5)
         self.assertEqual(context.exception.code, 403)
 
-    @patch("server.run_ipa", return_value={"app": {"display_name": "Mini Smoke"}, "return_value": 42})
-    def test_launch_route_streams_to_runner_only_after_sandbox_preflight(self, mock_run):
+    def test_launch_route_does_not_accept_mocked_physical_preflight_confirmation(self):
         request = urllib.request.Request(
             self.base + "/launch",
             data=b"synthetic package bytes",
@@ -199,15 +200,14 @@ class LocalServerTests(unittest.TestCase):
         )
         with patch("server.get_execution_status", return_value=ExecutionStatus(
             True, "preflight passed", 65534, 65534
-        )):
-            with urllib.request.urlopen(request, timeout=5) as response:
-                result = json.load(response)
-        self.assertEqual(result["return_value"], 42)
-        self.assertEqual(result["app"]["display_name"], "Mini Smoke")
-        mock_run.assert_called_once()
-        temporary_path = Path(mock_run.call_args.args[0])
-        self.assertEqual(mock_run.call_args.kwargs["display_filename"], "mini smoke.ipa")
-        self.assertFalse(temporary_path.exists())
+        )), patch("server.run_ipa") as mock_run, \
+             patch("server.tempfile.NamedTemporaryFile") as mock_temp:
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(context.exception.code, 501)
+        self.assertIn("physical Minis", json.load(context.exception)["error"])
+        mock_run.assert_not_called()
+        mock_temp.assert_not_called()
 
 
 if __name__ == "__main__":

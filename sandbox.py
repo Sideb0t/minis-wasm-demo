@@ -37,6 +37,7 @@ SUPERVISOR_MODULES = (
     "server.py", "app_runner.py", "sandbox.py", "ipa_analyzer.py", "ipa_worker.py",
     "ipa_worker_client.py", "ipa_limits.py",
     "dependency_graph.py", "dyld_exports.py", "dyld_runtime.py", "dyld_chained.py",
+    "dyld_loader_model.py", "dyld_symbol_resolver.py",
 )
 APP_SANDBOX_ROOT = "/"
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -423,9 +424,17 @@ def make_preexec_fn(root_directory: str | os.PathLike[str], uid: int, gid: int) 
 
 
 def stage_jail_files(helper_path: str | os.PathLike[str], image_path: str | os.PathLike[str],
-                     jail_root: str | os.PathLike[str], uid: int, gid: int) -> tuple[Path, Path]:
-    """Stage only the static runner and read-only app image inside an empty jail."""
+                     jail_root: str | os.PathLike[str], uid: int, gid: int,
+                     dylib_path: str | os.PathLike[str] | None = None) -> tuple[Path, Path]:
+    """Stage the static runner and exact read-only image set inside an empty jail."""
     root = Path(jail_root)
+    if not root.is_dir() or root.is_symlink() or any(root.iterdir()):
+        raise OSError("the native jail root must be a real, empty directory")
+    sources = (Path(helper_path), Path(image_path)) + ((Path(dylib_path),) if dylib_path is not None else ())
+    for source in sources:
+        metadata = source.lstat()
+        if not stat.S_ISREG(metadata.st_mode):
+            raise OSError("native jail inputs must be regular files, not symlinks or special files")
     helper_target = root / "app_macho_exec"
     image_target = root / "app.macho"
     shutil.copyfile(helper_path, helper_target)
@@ -434,6 +443,11 @@ def stage_jail_files(helper_path: str | os.PathLike[str], image_path: str | os.P
     os.chmod(helper_target, 0o500)
     os.chown(image_target, uid, gid)
     os.chmod(image_target, 0o400)
+    if dylib_path is not None:
+        dylib_target = root / "embedded.dylib"
+        shutil.copyfile(dylib_path, dylib_target)
+        os.chown(dylib_target, uid, gid)
+        os.chmod(dylib_target, 0o400)
     os.chmod(root, 0o555)
     return helper_target, image_target
 

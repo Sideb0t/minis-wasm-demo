@@ -319,6 +319,37 @@ class SandboxPolicyTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((root / "app_macho_exec").stat().st_mode), 0o500)
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o555)
 
+    def test_jail_stages_only_the_optional_fixed_name_readonly_dylib(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "jail"
+            root.mkdir()
+            helper = Path(directory) / "helper"
+            image = Path(directory) / "source.macho"
+            dylib = Path(directory) / "source.dylib"
+            helper.write_bytes(b"static helper")
+            image.write_bytes(b"synthetic Mach-O")
+            dylib.write_bytes(b"synthetic dylib")
+            sandbox.stage_jail_files(helper, image, root, os.getuid(), os.getgid(), dylib)
+            self.assertEqual(
+                sorted(item.name for item in root.iterdir()),
+                ["app.macho", "app_macho_exec", "embedded.dylib"],
+            )
+            staged = root / "embedded.dylib"
+            self.assertEqual(staged.read_bytes(), b"synthetic dylib")
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o400)
+
+    def test_jail_staging_refuses_preexisting_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "jail"
+            root.mkdir()
+            (root / "unexpected").write_bytes(b"not allowlisted")
+            helper = Path(directory) / "helper"
+            image = Path(directory) / "source.macho"
+            helper.write_bytes(b"helper")
+            image.write_bytes(b"image")
+            with self.assertRaisesRegex(OSError, "empty directory"):
+                sandbox.stage_jail_files(helper, image, root, os.getuid(), os.getgid())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

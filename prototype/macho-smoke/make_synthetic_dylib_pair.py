@@ -7,7 +7,9 @@ arbitrary iOS app; the paired C test runner validates their exact layout/code.
 from __future__ import annotations
 
 import argparse
+import plistlib
 import struct
+import zipfile
 from pathlib import Path
 
 MH_MAGIC_64 = 0xFEEDFACF
@@ -17,6 +19,7 @@ MH_DYLIB = 6
 LC_SEGMENT_64 = 0x19
 LC_LOAD_DYLIB = 0x0C
 LC_ID_DYLIB = 0x0D
+LC_RPATH = 0x8000001C
 LC_DYLD_EXPORTS_TRIE = 0x80000033
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
 LC_MAIN = 0x80000028
@@ -66,6 +69,12 @@ def _string_command(command: int, value: bytes) -> bytes:
     encoded = value + b"\0"
     size = (24 + len(encoded) + 7) & ~7
     return struct.pack("<IIIIII", command, size, 24, 0, 0, 0) + encoded + bytes(size - 24 - len(encoded))
+
+
+def _rpath_command(value: bytes) -> bytes:
+    encoded = value + b"\0"
+    size = (12 + len(encoded) + 7) & ~7
+    return struct.pack("<III", LC_RPATH, size, 12) + encoded + bytes(size - 12 - len(encoded))
 
 
 def _build_version() -> bytes:
@@ -122,6 +131,7 @@ def make_pair() -> tuple[bytes, bytes]:
         _segment("__DATA", MAIN_BASE + PAGE, PAGE, PAGE, 8, 3, 3),
         _segment("__LINKEDIT", MAIN_BASE + 2 * PAGE, PAGE, 2 * PAGE, len(fixups), 1, 1),
         _string_command(LC_LOAD_DYLIB, INSTALL_NAME),
+        _rpath_command(b"@executable_path/Frameworks"),
         struct.pack("<IIQQ", LC_MAIN, 24, ENTRY_OFFSET, 0),
         _build_version(),
         struct.pack("<IIII", LC_DYLD_CHAINED_FIXUPS, 16, MAIN_LINKEDIT_OFFSET, len(fixups)),
@@ -155,6 +165,30 @@ def write_pair(directory: Path) -> tuple[Path, Path]:
     main_path.write_bytes(main)
     dylib_path.write_bytes(dylib)
     return main_path, dylib_path
+
+
+def write_ipa(path: Path) -> Path:
+    """Write a synthetic fixture IPA; it is not a general iOS app package."""
+    main, dylib = make_pair()
+    info = {
+        "CFBundleExecutable": "MiniSmoke",
+        "CFBundleIdentifier": "org.openminis.synthetic-pair",
+        "CFBundleName": "MiniSmoke",
+        "CFBundleDisplayName": "Synthetic Pair",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "MinimumOSVersion": "15.0",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "Payload/MiniSmoke.app/Info.plist",
+            plistlib.dumps(info, fmt=plistlib.FMT_BINARY),
+        )
+        archive.writestr("Payload/MiniSmoke.app/MiniSmoke", main)
+        archive.writestr("Payload/MiniSmoke.app/Frameworks/libAnswer.dylib", dylib)
+    return path
 
 
 def main() -> None:
