@@ -8,6 +8,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from dependency_graph import MAX_GRAPH_EDGES, resolve_dependency_graph
 from ipa_analyzer import AnalysisError, analyze_ipa, inspect_macho
 
 
@@ -59,7 +60,8 @@ def make_macho(encrypted=False, dependencies=None, rpaths=(), dylib_id=None, fil
 
 
 def make_ipa(path, encrypted=False, app_dependencies=None, app_rpaths=(), include_embedded=False,
-             embedded_dylib_cpu_type=0x0100000C):
+             embedded_dylib_cpu_type=0x0100000C, framework_dependencies=(),
+             framework_rpaths=(), dylib_dependencies=(), dylib_rpaths=()):
     info = {
         "CFBundleExecutable": "Demo",
         "CFBundleIdentifier": "org.example.demo",
@@ -90,7 +92,8 @@ def make_ipa(path, encrypted=False, app_dependencies=None, app_rpaths=(), includ
             archive.writestr(
                 "Payload/Demo.app/Frameworks/Demo.framework/DemoFramework",
                 make_macho(
-                    dependencies=[],
+                    dependencies=framework_dependencies,
+                    rpaths=framework_rpaths,
                     dylib_id="@rpath/Demo.framework/DemoFramework",
                     file_type=6,
                 ),
@@ -98,7 +101,8 @@ def make_ipa(path, encrypted=False, app_dependencies=None, app_rpaths=(), includ
             archive.writestr(
                 "Payload/Demo.app/Frameworks/libSide.dylib",
                 make_macho(
-                    dependencies=[],
+                    dependencies=dylib_dependencies,
+                    rpaths=dylib_rpaths,
                     dylib_id="@rpath/libSide.dylib",
                     file_type=6,
                     cpu_type=embedded_dylib_cpu_type,
@@ -292,7 +296,7 @@ class IPAAnalyzerTests(unittest.TestCase):
             "unresolved": 1,
             "ambiguous": 0,
         })
-        self.assertEqual(resolution["scope"], "Direct load-command dependencies of the main app executable; not recursive.")
+        self.assertIn("Recursively follows inspected bundled MH_DYLIB", resolution["scope"])
         self.assertEqual(report["main_executable"]["run_paths"], ["@executable_path/Frameworks"])
         bundled = [entry for entry in resolution["entries"] if entry["status"] == "bundled"]
         self.assertEqual(
@@ -310,6 +314,130 @@ class IPAAnalyzerTests(unittest.TestCase):
         self.assertTrue(arch_presence["@rpath/Demo.framework/DemoFramework"])
         self.assertFalse(arch_presence["@rpath/libSide.dylib"])
         self.assertEqual(report["components"]["standalone_dynamic_libraries_inspected"], 1)
+
+    def test_builds_recursive_framework_dylib_graph_with_path_macros(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recursive.ipa"
+            make_ipa(
+                path,
+                app_dependencies=[(0x0C, "@rpath/Demo.framework/DemoFramework")],
+                app_rpaths=["@executable_path/Frameworks"],
+                include_embedded=True,
+                framework_dependencies=[
+                    (0x0C, "@loader_path/../libSide.dylib"),
+                    (0x80000018, "@executable_path/Frameworks/libSide.dylib"),
+                    (0x8000001F, "@rpath/libSide.dylib"),
+                ],
+                dylib_dependencies=[(0x0C, "/usr/lib/libSystem.B.dylib")],
+            )
+            report = analyze_ipa(path)
+
+        graph = report["components"]["dependency_resolution"]
+        self.assertEqual(graph["counts"], {
+            "bundled": 4,
+            "system": 1,
+            "unresolved": 0,
+            "ambiguous": 0,
+        })
+        self.assertEqual(len(graph["nodes"]), 3)
+        self.assertEqual(graph["total"], 5)
+        framework_path = "Payload/Demo.app/Frameworks/Demo.framework/DemoFramework"
+        dylib_path = "Payload/Demo.app/Frameworks/libSide.dylib"
+        nested = [entry for entry in graph["entries"] if entry["from_path"] == framework_path]
+        self.assertEqual(len(nested), 3)
+        self.assertTrue(all(entry["resolved_path"] == dylib_path for entry in nested))
+        self.assertEqual({entry["kind"] for entry in nested}, {"load", "weak load", "re-export"})
+        self.assertEqual(
+            next(entry for entry in graph["entries"] if entry["from_path"] == dylib_path)["status"],
+            "system",
+        )
+
+    def test_terminates_dependency_cycles_without_retraversing_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cycle.ipa"
+            make_ipa(
+                path,
+                app_dependencies=[(0x0C, "@rpath/Demo.framework/DemoFramework")],
+                app_rpaths=["@executable_path/Frameworks"],
+                include_embedded=True,
+                framework_dependencies=[(0x0C, "@rpath/libSide.dylib")],
+                dylib_dependencies=[(0x0C, "@rpath/Demo.framework/DemoFramework")],
+            )
+            graph = analyze_ipa(path)["components"]["dependency_resolution"]
+
+        self.assertEqual(graph["total"], 3)
+        self.assertEqual(len(graph["nodes"]), 3)
+        cycle_edges = [entry for entry in graph["entries"] if entry["cycle"]]
+        self.assertEqual(len(cycle_edges), 1)
+        self.assertIn("cycle", cycle_edges[0]["note"])
+
+    def test_keeps_escape_and_backslash_install_names_unresolved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unsafe-paths.ipa"
+            make_ipa(
+                path,
+                app_dependencies=[
+                    (0x0C, "@rpath/../../Other.dylib"),
+                    (0x0C, r"@rpath\\libSide.dylib"),
+                    (0x0C, "/private/var/containers/Outside.dylib"),
+                ],
+                app_rpaths=["@executable_path/Frameworks"],
+            )
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("Payload/Other.dylib", make_macho(dependencies=[], file_type=6))
+            graph = analyze_ipa(path)["components"]["dependency_resolution"]
+
+        self.assertEqual(graph["counts"]["unresolved"], 3)
+        self.assertTrue(all(entry["resolved_path"] is None for entry in graph["entries"]))
+
+    def test_reports_duplicate_archive_member_as_ambiguous(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.ipa"
+            make_ipa(
+                path,
+                app_dependencies=[(0x0C, "@rpath/libSide.dylib")],
+                app_rpaths=["@executable_path/Frameworks"],
+                include_embedded=True,
+            )
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr(
+                    "Payload/Demo.app/Frameworks/libSide.dylib",
+                    make_macho(dependencies=[], file_type=6),
+                )
+            graph = analyze_ipa(path)["components"]["dependency_resolution"]
+
+        self.assertEqual(graph["counts"]["ambiguous"], 1)
+        self.assertEqual(graph["entries"][0]["status"], "ambiguous")
+        self.assertEqual(graph["nodes"], [{
+            "path": "Payload/Demo.app/Demo",
+            "architecture": "arm64",
+            "file_type": "executable",
+            "dylib_id": None,
+            "dependency_count": 1,
+        }])
+
+    def test_caps_dependency_graph_edges(self):
+        slice_info = {
+            "architecture": "arm64",
+            "file_type": "executable",
+            "dependencies": [
+                {"install_name": "/private/unknown/lib.dylib", "kind": "load"}
+            ] * (MAX_GRAPH_EDGES + 7),
+            "rpaths": [],
+        }
+        graph = resolve_dependency_graph(
+            [slice_info],
+            "Payload/Demo.app/Demo",
+            "Payload/Demo.app",
+            {},
+            [],
+            set(),
+        )
+
+        self.assertTrue(graph["truncated"])
+        self.assertEqual(graph["total"], MAX_GRAPH_EDGES)
+        self.assertEqual(len(graph["entries"]), MAX_GRAPH_EDGES)
+        self.assertEqual(graph["counts"]["unresolved"], MAX_GRAPH_EDGES)
 
     def test_does_not_resolve_rpath_dependency_from_install_id_without_a_run_path(self):
         with tempfile.TemporaryDirectory() as directory:

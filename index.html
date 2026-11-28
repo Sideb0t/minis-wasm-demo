@@ -270,9 +270,10 @@
       addList(ipaReport, libraries, "No linked library names were detected in the inspected headers.");
       const resolution = components.dependency_resolution || {};
       const counts = resolution.counts || {};
-      addText(ipaReport, "h3", `Main executable dependencies (${resolution.total || 0})`);
-      addText(ipaReport, "p", resolution.scope || "Direct load-command dependencies only.", "note");
+      addText(ipaReport, "h3", `Mach-O dependency graph (${resolution.total || 0} edges)`);
+      addText(ipaReport, "p", resolution.scope || "Static dependency-path analysis only; not dyld.", "note");
       addDetails(ipaReport, [
+        ["Inspected graph nodes", (resolution.nodes || []).length],
         ["Matched inside IPA", counts.bundled || 0],
         ["Recognized system paths", counts.system || 0],
         ["Unresolved paths", counts.unresolved || 0],
@@ -281,11 +282,15 @@
       const dependencyRows = (resolution.entries || []).map(dependency => {
         const target = dependency.resolved_path || "not found in the inspected IPA";
         const architectureNote = dependency.status !== "bundled" ? "" : `; target arch ${dependency.resolved_architecture_present === true ? "present" : dependency.resolved_architecture_present === false ? "missing" : "not inspected"}`;
-        return `${String(dependency.status || "unresolved").toUpperCase()} · ${dependency.install_name} → ${target} (${dependency.kind}, ${dependency.architecture}${architectureNote})`;
+        const source = dependency.from_path || "main executable";
+        const depthNote = `depth ${dependency.depth ?? "?"}`;
+        const note = dependency.note ? `; ${dependency.note}` : "";
+        return `${String(dependency.status || "unresolved").toUpperCase()} · ${source} → ${dependency.install_name} → ${target} (${dependency.kind}, ${dependency.architecture}, ${depthNote}${architectureNote}${note})`;
       });
-      addList(ipaReport, dependencyRows, "No direct dylib dependencies were listed in the main executable.");
-      addText(ipaReport, "p", "This checks direct load commands and archive paths only; it does not run dyld, verify signatures, follow transitive dependencies, or prove the app can launch.", "note");
-      if (resolution.truncated) addText(ipaReport, "p", "The dependency list was truncated for display.", "note");
+      addList(ipaReport, dependencyRows, "No dylib dependency edges were listed in the inspected images.");
+      addText(ipaReport, "p", "This bounded report follows inspected bundled MH_DYLIB headers only. It does not run dyld, load images, resolve symbols, verify signatures, inspect Apple system libraries, or prove the app can launch.", "note");
+      if (resolution.rpath_context_conflict) addText(ipaReport, "p", "A bundled image was reached with different inherited run-path contexts; the static path reconstruction may differ from dyld load-order behavior.", "note");
+      if (resolution.truncated) addText(ipaReport, "p", "The dependency graph reached a traversal/report limit and may be incomplete.", "note");
 
       const warning = document.createElement("div");
       warning.className = "warning";

@@ -17,12 +17,13 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
+from dependency_graph import resolve_dependency_graph
+
 MAX_IPA_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 50_000
 MAX_PLIST_BYTES = 8 * 1024 * 1024
 MAX_BUNDLES = 128
 MAX_DYNAMIC_LIBRARIES = 128
-MAX_DEPENDENCY_REPORTS = 1_000
 MAX_BINARY_PREFIX_BYTES = 4 * 1024 * 1024
 MAX_MACHO_COMMANDS = 8_192
 
@@ -79,7 +80,6 @@ DYLIB_LOAD_COMMANDS = {
 }
 LC_ID_DYLIB = 0x0D
 LC_RPATH = 0x8000001C
-SYSTEM_LIBRARY_PREFIXES = ("/System/Library/", "/usr/lib/")
 
 
 class AnalysisError(ValueError):
@@ -522,108 +522,23 @@ def _inspect_loose_dynamic_libraries(
     return result, omitted
 
 
-def _expand_path_macros(path: str, loader_dir: str, executable_dir: str) -> str:
-    for macro, base in (("@loader_path", loader_dir), ("@executable_path", executable_dir)):
-        if path == macro:
-            return base
-        if path.startswith(macro + "/"):
-            return posixpath.join(base, path[len(macro) + 1:])
-    return path
-
-
-def _is_system_library(path: str) -> bool:
-    return any(path.startswith(prefix) for prefix in SYSTEM_LIBRARY_PREFIXES)
-
-
-def _resolve_main_dependencies(
+def _build_dependency_graph(
     architectures: list[dict[str, Any]],
     executable_path: str | None,
     app_root: str,
     members: dict[str, zipfile.ZipInfo],
-    bundles: list[dict[str, Any]],
+    binary_inventory: list[dict[str, Any]],
     duplicates: set[str],
 ) -> dict[str, Any]:
-    """Classify direct app-executable dependencies by install name and LC_RPATH."""
-    local_binary_architectures = {
-        item.get("executable_path"): {
-            slice_info.get("architecture")
-            for slice_info in (item.get("binary") or {}).get("architectures", [])
-            if slice_info.get("architecture")
-        }
-        for item in bundles
-        if item.get("executable_path") and item.get("binary")
-    }
-    entries: list[dict[str, Any]] = []
-    counts = {status: 0 for status in ("bundled", "system", "unresolved", "ambiguous")}
-    total = 0
-    for slice_info in architectures:
-        architecture = slice_info.get("architecture")
-        loader_dir = posixpath.dirname(executable_path) if executable_path else app_root
-        executable_dir = loader_dir
-        rpaths = slice_info.get("rpaths", [])
-        for dependency in slice_info.get("dependencies", []):
-            total += 1
-            install_name = dependency.get("install_name", "")
-            kind = dependency.get("kind", "load")
-            status = "unresolved"
-            resolved_path = None
-            candidates: list[str] = []
-
-            if install_name.startswith("/"):
-                normalized = posixpath.normpath(install_name)
-                if _is_system_library(normalized):
-                    status = "system"
-                    resolved_path = normalized
-            elif install_name.startswith("@rpath/"):
-                suffix = install_name[len("@rpath/"):]
-                for rpath in rpaths:
-                    expanded = _expand_path_macros(rpath, loader_dir, executable_dir)
-                    candidates.append(posixpath.normpath(posixpath.join(expanded, suffix)))
-            elif install_name.startswith(("@loader_path", "@executable_path")):
-                candidates.append(posixpath.normpath(
-                    _expand_path_macros(install_name, loader_dir, executable_dir)
-                ))
-
-            if status != "system":
-                for candidate in candidates:
-                    if _is_system_library(candidate):
-                        status = "system"
-                        resolved_path = candidate
-                        break
-                    if candidate in duplicates:
-                        status = "ambiguous"
-                        resolved_path = candidate
-                        break
-                    if (
-                        candidate in members
-                        and candidate.startswith(app_root + "/")
-                    ):
-                        status = "bundled"
-                        resolved_path = candidate
-                        break
-            counts[status] += 1
-            if len(entries) >= MAX_DEPENDENCY_REPORTS:
-                continue
-            target_architectures = local_binary_architectures.get(resolved_path) if resolved_path else None
-            entries.append({
-                "architecture": architecture,
-                "install_name": install_name,
-                "kind": kind,
-                "status": status,
-                "resolved_path": resolved_path,
-                "resolved_binary_inspected": resolved_path in local_binary_architectures if resolved_path else False,
-                "resolved_architecture_present": (
-                    architecture in target_architectures if target_architectures is not None else None
-                ),
-            })
-
-    return {
-        "scope": "Direct load-command dependencies of the main app executable; not recursive.",
-        "counts": counts,
-        "total": total,
-        "truncated": total > MAX_DEPENDENCY_REPORTS,
-        "entries": entries,
-    }
+    """Build a bounded, read-only dependency graph from the main executable."""
+    return resolve_dependency_graph(
+        architectures,
+        executable_path,
+        app_root,
+        members,
+        binary_inventory,
+        duplicates,
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -729,7 +644,7 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
             main_rpaths = list(dict.fromkeys(
                 rpath for item in binary_slices for rpath in item.get("rpaths", [])
             ))
-            dependency_resolution = _resolve_main_dependencies(
+            dependency_resolution = _build_dependency_graph(
                 binary_slices,
                 bundles[0].get("executable_path"),
                 app_root,
