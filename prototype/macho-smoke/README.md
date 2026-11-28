@@ -30,7 +30,9 @@ This is a two-segment mechanics test plus one deliberately tiny static-linking c
 
 ## Next technical barrier
 
-A real app typically brings many more load commands, segments and sections, dynamic dependencies, dyld fixups, signing/encryption details, runtime initialization and calls into Darwin/iOS frameworks. The first next engineering layer is to inspect a real test app's main executable and dependency graph, then determine which Mach-O load commands and dyld fixups a loader would need. This repository currently implements none of that dynamic-loading path.
+The repository-level IPA inspector now reads `LC_ID_DYLIB`, `LC_RPATH`, and typed direct dylib load commands; it checks the main executable's direct dependencies against exact archive paths for embedded frameworks and `.dylib` files, and reports recognized system paths, unresolved paths, and whether the matched binary has the requested architecture. It does not follow transitive dependencies or load any code. Its new tests still use synthetic Mach-O command tables; this repository has no real iOS Mach-O corpus, so the parser has not yet been validated against a genuine app binary.
+
+The next validation gate is a legally usable, unencrypted arm64 iOS main executable plus at least one embedded framework or dylib, inspected without execution. After that, a loader-facing step would need to handle real `LC_SEGMENT_64` layouts and dyld rebases/binds—especially chained fixups—before any mapping experiment. This prototype itself still rejects real images and implements none of that dynamic-loading path.
 
 Even a broader Mach-O loader would not by itself provide LiveContainer-like behavior on Linux. The app would also need compatible Darwin system calls, Apple runtime libraries, Objective-C/Swift initialization, UIKit and other iOS frameworks, graphics, signing-related behavior and app services. Linux Minis does not supply those iOS components. The current result is therefore only a synthetic ARM64 Linux test, not an imported or launched iOS `.app`.
 

@@ -162,6 +162,7 @@
         ["Architecture(s)", (binary.architectures || []).join(", ") || "Not detected"],
         ["Platform(s)", (binary.platforms || []).join(", ") || "Not detected"],
         ["Encrypted", binary.encrypted === null ? "Unknown (no encryption command)" : (binary.encrypted ? "Yes" : "No")],
+        ["Run paths", (binary.run_paths || []).join(", ") || "None detected"],
         ["Code-signature load command", binary.code_signature_load_command ? "Present" : "Not detected"]
       ]);
       if (binary.error) addText(ipaReport, "p", `Binary note: ${binary.error}`, "note");
@@ -183,6 +184,24 @@
       const libraries = components.linked_libraries || [];
       addText(ipaReport, "h3", `Linked libraries (${components.linked_library_count || libraries.length})`);
       addList(ipaReport, libraries, "No linked library names were detected in the inspected headers.");
+      const resolution = components.dependency_resolution || {};
+      const counts = resolution.counts || {};
+      addText(ipaReport, "h3", `Main executable dependencies (${resolution.total || 0})`);
+      addText(ipaReport, "p", resolution.scope || "Direct load-command dependencies only.", "note");
+      addDetails(ipaReport, [
+        ["Matched inside IPA", counts.bundled || 0],
+        ["Recognized system paths", counts.system || 0],
+        ["Unresolved paths", counts.unresolved || 0],
+        ["Ambiguous paths", counts.ambiguous || 0]
+      ]);
+      const dependencyRows = (resolution.entries || []).map(dependency => {
+        const target = dependency.resolved_path || "not found in the inspected IPA";
+        const architectureNote = dependency.status !== "bundled" ? "" : `; target arch ${dependency.resolved_architecture_present === true ? "present" : dependency.resolved_architecture_present === false ? "missing" : "not inspected"}`;
+        return `${String(dependency.status || "unresolved").toUpperCase()} · ${dependency.install_name} → ${target} (${dependency.kind}, ${dependency.architecture}${architectureNote})`;
+      });
+      addList(ipaReport, dependencyRows, "No direct dylib dependencies were listed in the main executable.");
+      addText(ipaReport, "p", "This checks direct load commands and archive paths only; it does not run dyld, verify signatures, follow transitive dependencies, or prove the app can launch.", "note");
+      if (resolution.truncated) addText(ipaReport, "p", "The dependency list was truncated for display.", "note");
 
       const warning = document.createElement("div");
       warning.className = "warning";

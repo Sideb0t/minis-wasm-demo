@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import plistlib
 import struct
 import zipfile
@@ -20,6 +21,8 @@ MAX_IPA_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 50_000
 MAX_PLIST_BYTES = 8 * 1024 * 1024
 MAX_BUNDLES = 128
+MAX_DYNAMIC_LIBRARIES = 128
+MAX_DEPENDENCY_REPORTS = 1_000
 MAX_BINARY_PREFIX_BYTES = 4 * 1024 * 1024
 MAX_MACHO_COMMANDS = 8_192
 
@@ -68,6 +71,9 @@ DYLIB_LOAD_COMMANDS = {
     0x8000001F: "re-export",
     0x80000023: "upward load",
 }
+LC_ID_DYLIB = 0x0D
+LC_RPATH = 0x8000001C
+SYSTEM_LIBRARY_PREFIXES = ("/System/Library/", "/usr/lib/")
 
 
 class AnalysisError(ValueError):
@@ -89,6 +95,20 @@ def _cpu_name(cpu_type: int, cpu_subtype: int) -> str:
     if cpu_type == 0x0100000C and (cpu_subtype & 0x00FFFFFF) == 2:
         return "arm64e"
     return name
+
+
+def _load_command_string(command_data: bytes, endian: str, minimum_offset: int, label: str) -> str:
+    if len(command_data) < minimum_offset or minimum_offset < 12:
+        raise AnalysisError(f"Mach-O {label} command is truncated.")
+    string_offset = struct.unpack_from(endian + "I", command_data, 8)[0]
+    if string_offset < minimum_offset or string_offset >= len(command_data):
+        raise AnalysisError(f"Mach-O {label} string offset is invalid.")
+    terminator = command_data.find(b"\0", string_offset)
+    if terminator < 0:
+        raise AnalysisError(f"Mach-O {label} string is not NUL-terminated.")
+    if terminator == string_offset:
+        raise AnalysisError(f"Mach-O {label} string is empty.")
+    return command_data[string_offset:terminator].decode("utf-8", "replace")
 
 
 def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
@@ -130,6 +150,9 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
     crypt_ids: list[int] = []
     has_code_signature = False
     dylibs: list[str] = []
+    dependencies: list[dict[str, str]] = []
+    rpaths: list[str] = []
+    dylib_id = None
     command_offset = header_size
     command_end = header_size + command_bytes
 
@@ -158,12 +181,21 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
             crypt_ids.append(crypt_id)
         elif command == 0x1D and command_size >= 16:  # LC_CODE_SIGNATURE
             has_code_signature = True
-        elif command in DYLIB_LOAD_COMMANDS and command_size >= 24:
-            name_offset = struct.unpack_from(endian + "I", command_data, 8)[0]
-            if 0 < name_offset < command_size:
-                raw_name = command_data[name_offset:].split(b"\0", 1)[0]
-                if raw_name:
-                    dylibs.append(raw_name.decode("utf-8", "replace"))
+        elif command in DYLIB_LOAD_COMMANDS:
+            if command_size < 24:
+                raise AnalysisError("Mach-O dylib load command is truncated.")
+            install_name = _load_command_string(command_data, endian, 24, "dylib")
+            dylibs.append(install_name)
+            dependencies.append({
+                "install_name": install_name,
+                "kind": DYLIB_LOAD_COMMANDS[command],
+            })
+        elif command == LC_ID_DYLIB:
+            if command_size < 24 or dylib_id is not None:
+                raise AnalysisError("Mach-O contains a truncated or duplicate LC_ID_DYLIB command.")
+            dylib_id = _load_command_string(command_data, endian, 24, "dylib ID")
+        elif command == LC_RPATH:
+            rpaths.append(_load_command_string(command_data, endian, 12, "LC_RPATH"))
         command_offset += command_size
 
     if command_offset != command_end:
@@ -184,6 +216,9 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
         "crypt_ids": crypt_ids,
         "has_code_signature_command": has_code_signature,
         "linked_libraries": list(dict.fromkeys(dylibs)),
+        "dependencies": dependencies,
+        "dylib_id": dylib_id,
+        "rpaths": list(dict.fromkeys(rpaths)),
         "load_command_count": command_count,
         "flags": f"0x{flags:x}",
     }
@@ -309,6 +344,7 @@ def _inspect_bundle(
         "short_version": _string_value(metadata, "CFBundleShortVersionString"),
         "minimum_os_from_plist": _string_value(metadata, "MinimumOSVersion"),
         "executable_name": executable,
+        "executable_path": None,
         "binary": None,
     }
     if executable:
@@ -318,8 +354,11 @@ def _inspect_bundle(
             base["binary_error"] = "Unsafe executable path in Info.plist; not inspected."
         else:
             executable_path = bundle_root + "/" + executable
+            base["executable_path"] = executable_path
             binary_info = members.get(executable_path)
-            if binary_info is None:
+            if executable_path in duplicates:
+                base["binary_error"] = "Duplicate archive path; executable was not inspected."
+            elif binary_info is None:
                 base["binary_error"] = "Executable named by Info.plist was not found."
             elif binary_info.file_size > MAX_IPA_BYTES:
                 base["binary_error"] = "Executable exceeds the inspection size limit."
@@ -331,6 +370,149 @@ def _inspect_bundle(
                 except (AnalysisError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
                     base["binary_error"] = str(exc)
     return base
+
+
+def _inspect_loose_dynamic_libraries(
+    archive: zipfile.ZipFile,
+    members: dict[str, zipfile.ZipInfo],
+    duplicates: set[str],
+    app_root: str,
+    known_paths: set[str],
+) -> tuple[list[dict[str, Any]], int]:
+    """Inspect standalone .dylib entries without extracting them from the IPA."""
+    prefix = app_root + "/"
+    paths = [
+        name for name in sorted(members)
+        if name.startswith(prefix) and name.endswith(".dylib") and name not in known_paths
+    ]
+    result: list[dict[str, Any]] = []
+    omitted = max(0, len(paths) - MAX_DYNAMIC_LIBRARIES)
+    for path in paths[:MAX_DYNAMIC_LIBRARIES]:
+        item: dict[str, Any] = {
+            "bundle_path": posixpath.dirname(path),
+            "display_name": posixpath.basename(path),
+            "executable_name": posixpath.basename(path),
+            "executable_path": path,
+            "binary": None,
+        }
+        info = members[path]
+        if path in duplicates:
+            item["binary_error"] = "Duplicate archive path; binary was not inspected."
+        elif info.file_size > MAX_IPA_BYTES:
+            item["binary_error"] = "Dylib exceeds the inspection size limit."
+        else:
+            try:
+                with archive.open(info, "r") as source:
+                    item["binary"] = inspect_macho(source, info.file_size)
+                item["binary_size_bytes"] = info.file_size
+            except (AnalysisError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                item["binary_error"] = str(exc)
+        result.append(item)
+    return result, omitted
+
+
+def _expand_path_macros(path: str, loader_dir: str, executable_dir: str) -> str:
+    for macro, base in (("@loader_path", loader_dir), ("@executable_path", executable_dir)):
+        if path == macro:
+            return base
+        if path.startswith(macro + "/"):
+            return posixpath.join(base, path[len(macro) + 1:])
+    return path
+
+
+def _is_system_library(path: str) -> bool:
+    return any(path.startswith(prefix) for prefix in SYSTEM_LIBRARY_PREFIXES)
+
+
+def _resolve_main_dependencies(
+    architectures: list[dict[str, Any]],
+    executable_path: str | None,
+    app_root: str,
+    members: dict[str, zipfile.ZipInfo],
+    bundles: list[dict[str, Any]],
+    duplicates: set[str],
+) -> dict[str, Any]:
+    """Classify direct app-executable dependencies by install name and LC_RPATH."""
+    local_binary_architectures = {
+        item.get("executable_path"): {
+            slice_info.get("architecture")
+            for slice_info in (item.get("binary") or {}).get("architectures", [])
+            if slice_info.get("architecture")
+        }
+        for item in bundles
+        if item.get("executable_path") and item.get("binary")
+    }
+    entries: list[dict[str, Any]] = []
+    counts = {status: 0 for status in ("bundled", "system", "unresolved", "ambiguous")}
+    total = 0
+    for slice_info in architectures:
+        architecture = slice_info.get("architecture")
+        loader_dir = posixpath.dirname(executable_path) if executable_path else app_root
+        executable_dir = loader_dir
+        rpaths = slice_info.get("rpaths", [])
+        for dependency in slice_info.get("dependencies", []):
+            total += 1
+            install_name = dependency.get("install_name", "")
+            kind = dependency.get("kind", "load")
+            status = "unresolved"
+            resolved_path = None
+            candidates: list[str] = []
+
+            if install_name.startswith("/"):
+                normalized = posixpath.normpath(install_name)
+                if _is_system_library(normalized):
+                    status = "system"
+                    resolved_path = normalized
+            elif install_name.startswith("@rpath/"):
+                suffix = install_name[len("@rpath/"):]
+                for rpath in rpaths:
+                    expanded = _expand_path_macros(rpath, loader_dir, executable_dir)
+                    candidates.append(posixpath.normpath(posixpath.join(expanded, suffix)))
+            elif install_name.startswith(("@loader_path", "@executable_path")):
+                candidates.append(posixpath.normpath(
+                    _expand_path_macros(install_name, loader_dir, executable_dir)
+                ))
+
+            if status != "system":
+                for candidate in candidates:
+                    if _is_system_library(candidate):
+                        status = "system"
+                        resolved_path = candidate
+                        break
+                    if candidate in duplicates:
+                        status = "ambiguous"
+                        resolved_path = candidate
+                        break
+                    if (
+                        candidate in members
+                        and candidate.startswith(app_root + "/")
+                    ):
+                        status = "bundled"
+                        resolved_path = candidate
+                        break
+            counts[status] += 1
+            if len(entries) >= MAX_DEPENDENCY_REPORTS:
+                continue
+            target_architectures = local_binary_architectures.get(resolved_path) if resolved_path else None
+            entries.append({
+                "architecture": architecture,
+                "install_name": install_name,
+                "kind": kind,
+                "status": status,
+                "resolved_path": resolved_path,
+                "resolved_binary_inspected": resolved_path in local_binary_architectures if resolved_path else False,
+                "resolved_architecture_present": (
+                    architecture in target_architectures if target_architectures is not None else None
+                ),
+            })
+
+    return {
+        "scope": "Direct load-command dependencies of the main app executable; not recursive.",
+        "counts": counts,
+        "total": total,
+        "truncated": total > MAX_DEPENDENCY_REPORTS,
+        "entries": entries,
+    }
 
 
 def _sha256(path: Path) -> str:
@@ -401,6 +583,15 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
             ]
             if not bundles:
                 raise AnalysisError("Could not inspect the main app bundle.")
+            known_paths = {
+                bundle.get("executable_path")
+                for bundle in bundles
+                if bundle.get("executable_path")
+            }
+            loose_dylibs, omitted_dylibs = _inspect_loose_dynamic_libraries(
+                archive, members, duplicates, app_root, known_paths
+            )
+            binary_inventory = bundles + loose_dylibs
 
             app_binary = bundles[0].get("binary")
             binary_slices = app_binary.get("architectures", []) if isinstance(app_binary, dict) else []
@@ -413,17 +604,28 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
             minimum_os = next((item.get("minimum_os") for item in binary_slices if item.get("minimum_os")), None)
             linked_libraries = list(dict.fromkeys(
                 library
-                for bundle in bundles
+                for bundle in binary_inventory
                 for slice_info in (bundle.get("binary") or {}).get("architectures", [])
                 for library in slice_info.get("linked_libraries", [])
             ))
             encrypted_values = [
                 slice_info.get("encrypted")
-                for bundle in bundles
+                for bundle in binary_inventory
                 for slice_info in (bundle.get("binary") or {}).get("architectures", [])
                 if slice_info.get("encrypted") is not None
             ]
             main_encrypted = [item.get("encrypted") for item in binary_slices if item.get("encrypted") is not None]
+            main_rpaths = list(dict.fromkeys(
+                rpath for item in binary_slices for rpath in item.get("rpaths", [])
+            ))
+            dependency_resolution = _resolve_main_dependencies(
+                binary_slices,
+                bundles[0].get("executable_path"),
+                app_root,
+                members,
+                binary_inventory,
+                duplicates,
+            )
             app_root_prefix = app_root + "/"
             has_profile = any(
                 name.startswith(app_root_prefix) and name.endswith("/embedded.mobileprovision")
@@ -468,6 +670,7 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
                     "code_signature_load_command": any(
                         item.get("has_code_signature_command") for item in binary_slices
                     ),
+                    "run_paths": main_rpaths,
                     "size_bytes": bundles[0].get("binary_size_bytes"),
                     "error": bundles[0].get("binary_error"),
                 },
@@ -477,8 +680,11 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
                     "frameworks": framework_count,
                     "embedded_provisioning_profile": has_profile,
                     "bundle_details": bundles,
+                    "standalone_dynamic_libraries_inspected": len(loose_dylibs),
+                    "standalone_dynamic_libraries_omitted": omitted_dylibs,
                     "linked_libraries": linked_libraries[:100],
                     "linked_library_count": len(linked_libraries),
+                    "dependency_resolution": dependency_resolution,
                     "any_inspected_binary_encrypted": any(value is True for value in encrypted_values) if encrypted_values else None,
                 },
                 "execution_assessment": {
