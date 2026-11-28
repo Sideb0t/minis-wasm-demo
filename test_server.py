@@ -104,6 +104,18 @@ class LocalServerTests(unittest.TestCase):
         self.assertIn("disabled by default", data["ipa_execution_reason"])
         self.assertIn("seccomp", data["ipa_execution_scope"])
 
+    def test_health_reports_unavailable_ipa_worker_reason(self):
+        reason = "sandbox probe failed: OSError: Function not implemented"
+        with patch("server.get_execution_status", return_value=ExecutionStatus(
+            False, "Native execution is disabled by default."
+        )), patch("server.get_ipa_worker_status", return_value=ExecutionStatus(
+            False, reason
+        )), patch.dict(os.environ, {}, clear=True):
+            with urllib.request.urlopen(self.base + "/health", timeout=3) as response:
+                data = json.load(response)
+        self.assertFalse(data["ipa_inspection"])
+        self.assertEqual(data["ipa_inspection_reason"], reason)
+
     def test_preflight_endpoint_returns_each_failed_control_without_upload_or_execution(self):
         report = {
             "ok": False,
@@ -207,6 +219,13 @@ class LocalServerTests(unittest.TestCase):
     def test_home_page_exposes_local_json_ipa_report_download(self):
         with urllib.request.urlopen(self.base + "/", timeout=3) as response:
             page = response.read().decode("utf-8")
+        self.assertIn('id="ipa-availability" class="note warning" role="status"', page)
+        self.assertIn('id="ipa-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose an iOS IPA file" disabled', page)
+        self.assertIn('id="inspect-ipa" type="button" disabled', page)
+        self.assertIn('fetch("/health", { cache: "no-store" })', page)
+        self.assertIn("health.ipa_inspection === true", page)
+        self.assertIn("health.ipa_inspection_reason", page)
+        self.assertIn("File selection and upload are disabled.", page)
         self.assertIn('id="download-ipa-report" type="button" disabled', page)
         self.assertIn('downloadReportButton.addEventListener("click"', page)
         self.assertIn("JSON.stringify(lastIpaReport, null, 2)", page)

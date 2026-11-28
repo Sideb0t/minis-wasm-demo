@@ -40,8 +40,9 @@
   <section aria-labelledby="ipa-heading">
     <h2 id="ipa-heading">Inspect an iOS IPA</h2>
     <p>Select an <code>.ipa</code> file to inspect its app metadata and Mach-O executable headers. The file is sent only to this local server, inspected without extracting or running its contents, then the temporary upload is deleted.</p>
-    <input id="ipa-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose an iOS IPA file">
-    <button id="inspect-ipa" type="button">Inspect IPA</button>
+    <p id="ipa-availability" class="note warning" role="status" aria-live="polite">Checking whether isolated IPA analysis is available on this host…</p>
+    <input id="ipa-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose an iOS IPA file" disabled>
+    <button id="inspect-ipa" type="button" disabled>Inspect IPA</button>
     <button id="download-ipa-report" type="button" disabled>Download report (.json)</button>
     <output id="ipa-status" aria-live="polite">No file selected.</output>
     <p class="note">Maximum upload: 512 MiB. This inspector does not execute the IPA.</p>
@@ -79,6 +80,7 @@
     const ipaInput = document.querySelector("#ipa-file");
     const ipaStatus = document.querySelector("#ipa-status");
     const ipaReport = document.querySelector("#ipa-report");
+    const ipaAvailability = document.querySelector("#ipa-availability");
     const downloadReportButton = document.querySelector("#download-ipa-report");
     const inspectButton = document.querySelector("#inspect-ipa");
     const saveButton = document.querySelector("#save-result");
@@ -91,6 +93,31 @@
     let lastIpaReport = null;
     const manualRestartCommand = "cd /root/minis-wasm-demo && env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S server.py";
     let wasmResult = null;
+
+    async function checkIpaAvailability() {
+      try {
+        const response = await fetch("/health", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const health = await response.json();
+        if (health.ipa_inspection === true) {
+          ipaAvailability.className = "note good";
+          ipaAvailability.textContent = "The isolated IPA-analysis worker is available. Inspection does not execute the IPA.";
+          ipaInput.disabled = false;
+          inspectButton.disabled = false;
+          return;
+        }
+        const reason = typeof health.ipa_inspection_reason === "string" && health.ipa_inspection_reason
+          ? health.ipa_inspection_reason
+          : "The server did not provide a reason.";
+        ipaAvailability.className = "note warning";
+        ipaAvailability.textContent = `IPA analysis is unavailable on this host. File selection and upload are disabled. ${reason}`;
+      } catch (error) {
+        ipaAvailability.className = "note warning";
+        ipaAvailability.textContent = `Could not confirm IPA-analysis availability. File selection and upload remain disabled until the local server can be checked. ${error.message}`;
+      }
+    }
+
+    checkIpaAvailability();
 
     async function waitForUpdatedServer(previousInstance) {
       const deadline = Date.now() + 15000;
