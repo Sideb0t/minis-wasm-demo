@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from dyld_runtime import DyldRuntimeError, apply_chained_rebases_to_file
 from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
 
 ROOT = Path(__file__).resolve().parent
@@ -55,8 +56,8 @@ def _check_supported_report(report: dict[str, Any]) -> tuple[str, str]:
         raise AppExecutionError("This prototype does not load dylibs or system frameworks; the app must have no dynamic dependencies.")
 
     fixups = slice_info.get("dyld_fixups") or {}
-    if any(item.get("size_bytes", 0) for item in fixups.get("chained", [])):
-        raise AppExecutionError("Chained dyld fixups are not integrated into the executor yet.")
+    if len(fixups.get("chained", [])) > 1:
+        raise AppExecutionError("Multiple chained dyld fixup commands are not supported.")
     for record in fixups.get("classic_dyld_info", []):
         if any(record.get(kind, {}).get("size_bytes", 0) for kind in ("rebase", "bind", "weak_bind", "lazy_bind")):
             raise AppExecutionError("Classic dyld rebase/bind streams are not integrated into the executor yet.")
@@ -117,6 +118,10 @@ def run_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -
     except AnalysisError as exc:
         raise AppExecutionError(str(exc)) from exc
     executable_path, app_name = _check_supported_report(report)
+    bundle_details = (report.get("components") or {}).get("bundle_details") or []
+    main_binary = bundle_details[0].get("binary") if bundle_details else None
+    main_slices = (main_binary or {}).get("architectures") or []
+    fixups = main_slices[0].get("dyld_fixups") or {} if main_slices else {}
 
     try:
         with zipfile.ZipFile(path, "r") as archive:
@@ -143,6 +148,12 @@ def run_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -
                         target.write(block)
                 if written != member.file_size:
                     raise AppExecutionError("The app executable was truncated while reading the IPA.")
+                chained_records = fixups.get("chained", [])
+                if any(item.get("size_bytes", 0) for item in chained_records):
+                    try:
+                        apply_chained_rebases_to_file(image_path)
+                    except DyldRuntimeError as exc:
+                        raise AppExecutionError(f"Unsupported chained dyld fixups: {exc}") from exc
                 image_path.chmod(0o500)
 
                 command = [str(APP_EXECUTABLE), str(image_path), app_name]

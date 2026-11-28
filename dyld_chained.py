@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Narrow, bounds-checked model for 64-bit-offset dyld chained fixups.
+"""Narrow, bounds-checked decoder and patcher for chained dyld fixups.
 
-Supported only for tests: fixups_version=0, DYLD_CHAINED_PTR_64_OFFSET,
+Supports only fixups_version=0, DYLD_CHAINED_PTR_64_OFFSET,
 DYLD_CHAINED_IMPORT, and uncompressed symbols. Multi-start pages, arm64e,
 compressed symbols, other import layouts, and nonzero rebase high8 values are
-rejected. This module never maps or executes Mach-O code.
+rejected. It patches supplied buffers only; it never maps or executes Mach-O
+code and is not a general dyld implementation.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ DYLD_CHAINED_PTR_64_OFFSET = 6
 DYLD_CHAINED_IMPORT = 1
 DYLD_CHAINED_PTR_START_NONE = 0xFFFF
 DYLD_CHAINED_PTR_START_MULTI = 0x8000
-MAX_FIXUPS = 1_000_000
+MAX_FIXUPS = 100_000
 UINT64_MAX = (1 << 64) - 1
 
 

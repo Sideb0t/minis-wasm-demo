@@ -815,12 +815,14 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
                         "An ARM64 CPU match does not provide iOS system frameworks such as UIKit, "
                         "Apple's process services, or iOS signing/runtime behavior. A separate "
                         "experimental runner can call LC_MAIN only for thin, unencrypted ARM64 "
-                        "device-iOS executables with no dylib dependencies or dyld fixups; it is "
-                        "not a full iOS runtime and does not display a normal app UI."
+                        "device-iOS executables with no dylib dependencies; it applies only a "
+                        "narrow chained-rebase subset and rejects symbol binds and classic dyld "
+                        "streams. It is not a full iOS runtime and does not display a normal app UI."
                     ),
                     "next_step": (
-                        "Use Run supported app only for the constrained subset on Linux/AArch64. Typical "
-                        "iOS apps need a real iOS runtime or a much larger compatibility layer."
+                        "Use Run supported app only for its constrained dependency-free subset on Linux/AArch64. "
+                        "Typical iOS apps need Darwin services, a dyld-compatible loader, Apple runtime "
+                        "libraries, UIKit, and a much larger compatibility layer."
                     ),
                 },
             }

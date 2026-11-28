@@ -44,11 +44,12 @@ class AppRunnerValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(AppExecutionError, "does not load dylibs"):
             _check_supported_report(self.report)
 
-    def test_rejects_chained_fixups_until_integrated(self):
+    def test_accepts_chained_fixups_for_the_rebase_only_runtime(self):
         slice_info = self.report["components"]["bundle_details"][0]["binary"]["architectures"][0]
         slice_info["dyld_fixups"] = {"chained": [{"size_bytes": 8}], "classic_dyld_info": []}
-        with self.assertRaisesRegex(AppExecutionError, "Chained dyld fixups"):
-            _check_supported_report(self.report)
+        executable_path, app_name = _check_supported_report(self.report)
+        self.assertEqual(executable_path, "Payload/MiniSmoke.app/MiniSmoke")
+        self.assertEqual(app_name, "Mini Smoke")
 
     def test_refuses_to_execute_from_an_x86_host(self):
         with patch("app_runner.platform.machine", return_value="x86_64"):

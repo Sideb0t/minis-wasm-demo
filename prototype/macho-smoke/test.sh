@@ -86,6 +86,25 @@ PY
   app_result=$(cat "$BUILD/app-result.txt")
   echo "$app_result"
   echo "$app_result" | grep -F "MACHO_APP_EXECUTED return=42" >/dev/null
+  python3 - "$BUILD/chained-rebase.macho" "$HERE/../.." <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[2]).resolve()))
+from test_dyld_runtime import _image
+from dyld_runtime import apply_chained_rebases
+
+prepared, count = apply_chained_rebases(_image())
+if count != 1:
+    raise SystemExit(f"expected one chained rebase, got {count}")
+Path(sys.argv[1]).write_bytes(prepared)
+PY
+  "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.aarch64" \
+    "$BUILD/chained-rebase.macho" "Mini Smoke" 3 3>"$BUILD/chained-rebase-result.txt"
+  rebase_result=$(cat "$BUILD/chained-rebase-result.txt")
+  echo "$rebase_result"
+  echo "$rebase_result" | grep -F "MACHO_APP_EXECUTED return=42" >/dev/null
+  echo "AARCH64_QEMU_CHAINED_REBASE_OK prepared image was mapped and entered"
   python3 - "$BUILD/minimal-app.macho" "$BUILD" <<'PY'
 import struct
 import sys

@@ -55,7 +55,7 @@
     <input id="launch-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose a trusted iOS IPA to run">
     <button id="launch-ipa" type="button">Run supported app</button>
     <output id="launch-status" aria-live="polite">No app selected.</output>
-    <p class="note">This first engine slice is for tiny apps whose <code>LC_MAIN</code> entry returns directly; apps using system frameworks, dylibs, dyld fixups, or Objective-C/Swift startup are rejected. The app's result is shown here; this does not create a native app window.</p>
+    <p class="note">This engine slice accepts only tiny dependency-free apps whose <code>LC_MAIN</code> entry returns directly. It can apply a narrow chained-dyld rebase subset (Mach-O up to 64 MiB); symbol binds, classic dyld streams, frameworks, dylibs, and Objective-C/Swift startup remain unsupported. The app's result is shown here; this does not create a native app window.</p>
   </section>
 
   <section aria-labelledby="wasm-heading">

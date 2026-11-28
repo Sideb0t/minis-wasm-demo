@@ -1,11 +1,13 @@
 /*
  * Constrained ARM64 iOS Mach-O entry runner for dependency-free MH_EXECUTE apps.
  *
- * This is not dyld or an iOS runtime. It only maps a thin, little-endian,
- * arm64-all iOS executable at its preferred VM addresses when those addresses
- * are free, rejects dynamic dependencies, encryption, and dyld fixups, then
- * calls LC_MAIN as a C main(argc, argv, envp, apple) entry. It intentionally
- * executes app code only on Linux/AArch64; other hosts validate and refuse.
+ * This is not dyld or an iOS runtime. The Python IPA runner can first apply one
+ * narrow chained-rebase subset; this helper itself only maps a thin,
+ * little-endian, arm64-all iOS executable at its preferred VM addresses when
+ * those addresses are free, rejects dynamic dependencies, encryption, and any
+ * remaining dyld fixups, then calls LC_MAIN as a C main(argc, argv, envp, apple)
+ * entry. It intentionally executes app code only on Linux/AArch64; other hosts
+ * validate and refuse.
  *
  * App code runs with the helper's OS identity and is NOT sandboxed. Only run
  * software the user trusts. The Python wrapper adds time/resource limits, not
