@@ -2,6 +2,7 @@
 """Tests for native execution's fail-closed sandbox controls."""
 from __future__ import annotations
 
+import json
 import os
 import stat
 import struct
@@ -38,6 +39,67 @@ class SandboxPolicyTests(unittest.TestCase):
         self.assertTrue(ready, reason)
         self.assertEqual(run.call_args.args[0][-1], "/tmp/open-minis-probe")
         temporary_directory.return_value.__exit__.assert_called_once()
+
+    def test_diagnostic_probe_counts_seccomp_only_when_fixed_forbidden_syscall_is_killed(self):
+        before_seccomp = [
+            {"id": check_id, "name": name, "status": "pass", "detail": "mock setup verified"}
+            for check_id, name in sandbox.PREFLIGHT_CHILD_CHECKS[:-1]
+        ]
+        armed = {"seccomp": {
+            "id": "seccomp", "name": "Deny-by-default seccomp enforcement",
+            "status": "armed", "detail": "fixed filter installed",
+        }}
+        output = (json.dumps({"checks": before_seccomp}) + "\n" + json.dumps(armed) + "\n").encode()
+        with tempfile.TemporaryDirectory() as probe_root, patch("sandbox.subprocess.run", return_value=SimpleNamespace(
+            returncode=-sandbox.signal.SIGSYS, stdout=output, stderr=b""
+        )):
+            checks = sandbox._run_diagnostic_probe(65534, 65534)
+        self.assertEqual([item["status"] for item in checks[:-1]], ["pass"] * (len(checks) - 1))
+        self.assertEqual(checks[-1]["status"], "pass")
+        self.assertIn("terminated with SIGSYS", checks[-1]["detail"])
+
+        with tempfile.TemporaryDirectory() as probe_root, patch("sandbox.subprocess.run", return_value=SimpleNamespace(
+            returncode=0, stdout=output, stderr=b""
+        )):
+            checks = sandbox._run_diagnostic_probe(65534, 65534)
+        self.assertEqual(checks[-1]["status"], "fail")
+        self.assertIn("not terminated", checks[-1]["detail"])
+
+    def test_positive_preflight_report_still_keeps_native_launch_disabled(self):
+        child_checks = [
+            {"id": check_id, "name": name, "status": "pass", "detail": "control verified"}
+            for check_id, name in sandbox.PREFLIGHT_CHILD_CHECKS
+        ]
+        with patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="aarch64"), \
+             patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
+             patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._run_diagnostic_probe", return_value=child_checks):
+            report = sandbox.get_readonly_preflight_report()
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["launch_enabled"])
+        self.assertEqual(
+            {item["id"] for item in report["checks"]},
+            {"platform", "sandbox_account"} | {item[0] for item in sandbox.PREFLIGHT_CHILD_CHECKS},
+        )
+        self.assertIn("does not validate the full launcher", report["message"])
+
+    def test_preflight_report_exposes_host_mismatch_and_failed_checks(self):
+        child_checks = [
+            {"id": check_id, "name": name, "status": "fail", "detail": "Operation not permitted"}
+            for check_id, name in sandbox.PREFLIGHT_CHILD_CHECKS
+        ]
+        with patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.platform.machine", return_value="x86_64"), \
+             patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
+             patch("sandbox.os.geteuid", return_value=1000), \
+             patch("sandbox._run_diagnostic_probe", return_value=child_checks):
+            report = sandbox.get_readonly_preflight_report()
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["launch_enabled"])
+        self.assertEqual(report["checks"][0]["id"], "platform")
+        self.assertEqual(report["checks"][0]["status"], "fail")
+        self.assertTrue(all(item["status"] == "fail" for item in report["checks"][2:]))
 
     def test_helper_policy_marker_is_read_without_executing_helper(self):
         with tempfile.NamedTemporaryFile() as helper, \

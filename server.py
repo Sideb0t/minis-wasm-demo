@@ -74,7 +74,8 @@ from urllib.parse import unquote, urlsplit
 from app_runner import APP_EXECUTABLE, AppExecutionError, AppExecutionUnavailable, run_ipa
 from ipa_limits import MAX_IPA_BYTES
 from ipa_worker_client import IPAWorkerError, IPAWorkerUnavailable, analyze_ipa_in_worker
-from sandbox import execution_enabled, get_execution_status, get_ipa_worker_status, root_supervisor_preflight_ready
+from sandbox import (execution_enabled, get_execution_status, get_ipa_worker_status,
+                     get_readonly_preflight_report, root_supervisor_preflight_ready)
 
 HOST = "127.0.0.1"
 PORT = 8080
@@ -102,12 +103,36 @@ class DemoHandler(BaseHTTPRequestHandler):
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self._reply(status, payload, "application/json; charset=utf-8")
 
+    def _same_origin_local_request(self):
+        origin_header = self.headers.get("Origin", "")
+        host_header = self.headers.get("Host", "")
+        try:
+            origin = urlsplit(origin_header)
+            request_host = urlsplit("//" + host_header)
+            host_name = request_host.hostname or ""
+            is_loopback = host_name.lower() == "localhost" or ipaddress.ip_address(host_name).is_loopback
+            same_origin = (
+                origin.scheme == "http"
+                and not origin.username
+                and not origin.password
+                and origin.hostname == request_host.hostname
+                and origin.port == request_host.port
+                and is_loopback
+            )
+        except ValueError:
+            same_origin = False
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        return same_origin and (not fetch_site or fetch_site == "same-origin")
+
     def do_GET(self):
         routes = {
             "/": ("index.html", "text/html; charset=utf-8"),
             "/index.html": ("index.html", "text/html; charset=utf-8"),
             "/demo.wasm": ("demo.wasm", "application/wasm"),
         }
+        if self.path == "/preflight":
+            self._reply(405, "Use POST for the read-only preflight.\n")
+            return
         if self.path == "/health":
             execution_status = get_execution_status(APP_EXECUTABLE)
             worker_status = get_ipa_worker_status()
@@ -134,6 +159,9 @@ class DemoHandler(BaseHTTPRequestHandler):
         self._reply(200, payload, content_type)
 
     def do_POST(self):
+        if self.path == "/preflight":
+            self._run_readonly_preflight()
+            return
         if self.path == "/analyze":
             self._analyze_upload()
             return
@@ -164,26 +192,25 @@ class DemoHandler(BaseHTTPRequestHandler):
         (data_dir / "result.txt").write_bytes(value + b"\n")
         self._reply(201, "Saved to data/result.txt\n")
 
-    def _launch_upload(self):
-        origin_header = self.headers.get("Origin", "")
-        host_header = self.headers.get("Host", "")
+    def _run_readonly_preflight(self):
+        if not self._same_origin_local_request():
+            self._json(403, {"error": "Preflight accepts only same-origin requests from this local page."})
+            return
+        if self.headers.get("Transfer-Encoding"):
+            self._json(400, {"error": "Preflight does not accept a request body."})
+            return
         try:
-            origin = urlsplit(origin_header)
-            request_host = urlsplit("//" + host_header)
-            host_name = request_host.hostname or ""
-            is_loopback = host_name.lower() == "localhost" or ipaddress.ip_address(host_name).is_loopback
-            same_origin = (
-                origin.scheme == "http"
-                and not origin.username
-                and not origin.password
-                and origin.hostname == request_host.hostname
-                and origin.port == request_host.port
-                and is_loopback
-            )
+            length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            same_origin = False
-        fetch_site = self.headers.get("Sec-Fetch-Site")
-        if not same_origin or (fetch_site and fetch_site != "same-origin"):
+            self._json(400, {"error": "Preflight does not accept a request body."})
+            return
+        if length != 0:
+            self._json(400, {"error": "Preflight does not accept a request body."})
+            return
+        self._json(200, get_readonly_preflight_report())
+
+    def _launch_upload(self):
+        if not self._same_origin_local_request():
             self._json(403, {"error": "App launch accepts only same-origin requests from this local page."})
             return
         if not NATIVE_LAUNCH_CONFIRMED_ON_MINIS:

@@ -35,6 +35,13 @@ def make_test_ipa(path):
         archive.writestr("Payload/Smoke.app/Smoke", header + build)
 
 
+def make_preflight_request(base, data=b"", origin=None):
+    return urllib.request.Request(
+        base + "/preflight", data=data,
+        headers={"Origin": origin or base}, method="POST",
+    )
+
+
 class LocalServerTests(unittest.TestCase):
     def test_root_startup_gate_rejects_non_isolated_python_before_project_imports(self):
         flags = SimpleNamespace(isolated=False, no_site=False, no_user_site=False, ignore_environment=False)
@@ -95,6 +102,96 @@ class LocalServerTests(unittest.TestCase):
         self.assertFalse(data["ipa_execution_enabled"])
         self.assertIn("disabled by default", data["ipa_execution_reason"])
         self.assertIn("seccomp", data["ipa_execution_scope"])
+
+    def test_preflight_endpoint_returns_each_failed_control_without_upload_or_execution(self):
+        report = {
+            "ok": False,
+            "checks": [
+                {"id": "namespaces", "name": "Private namespaces", "status": "fail",
+                 "detail": "PermissionError: unshare: Operation not permitted"},
+                {"id": "seccomp", "name": "Deny-by-default seccomp enforcement", "status": "pass",
+                 "detail": "fixed forbidden syscall was terminated with SIGSYS"},
+            ],
+            "launch_enabled": False,
+            "message": "Current host only.",
+        }
+        with patch("server.get_readonly_preflight_report", return_value=report) as preflight, \
+             patch("server.get_execution_status") as execution_status, \
+             patch("server.run_ipa") as run_ipa, \
+             patch("server.tempfile.NamedTemporaryFile") as temporary_upload:
+            with urllib.request.urlopen(make_preflight_request(self.base), timeout=3) as response:
+                data = json.load(response)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["launch_enabled"])
+        self.assertEqual(data["checks"][0]["detail"], "PermissionError: unshare: Operation not permitted")
+        preflight.assert_called_once_with()
+        execution_status.assert_not_called()
+        run_ipa.assert_not_called()
+        temporary_upload.assert_not_called()
+
+    def test_preflight_endpoint_runs_real_fixed_probe_and_reports_every_control(self):
+        with urllib.request.urlopen(make_preflight_request(self.base), timeout=10) as response:
+            report = json.load(response)
+        expected_ids = {
+            "platform", "sandbox_account", "namespaces", "chroot", "resource_limits",
+            "privilege_drop", "no_new_privs", "parent_death_signal", "seccomp",
+        }
+        self.assertIsInstance(report["ok"], bool)
+        self.assertFalse(report["launch_enabled"])
+        self.assertTrue(report["message"])
+        self.assertEqual({item["id"] for item in report["checks"]}, expected_ids)
+        self.assertTrue(all(item["status"] in {"pass", "fail", "not_run"} for item in report["checks"]))
+        self.assertTrue(all(item["detail"] for item in report["checks"]))
+
+    def test_positive_preflight_response_does_not_unlock_launch(self):
+        report = {
+            "ok": True,
+            "checks": [{"id": "all", "name": "All controls", "status": "pass", "detail": "verified"}],
+            "launch_enabled": False,
+            "message": "Current host only.",
+        }
+        with patch.dict(os.environ, {"OPEN_MINIS_ENABLE_NATIVE_EXECUTION": "1"}), \
+             patch("server.get_readonly_preflight_report", return_value=report), \
+             patch("server.get_execution_status", return_value=ExecutionStatus(True, "mock ready")) as status, \
+             patch("server.run_ipa") as run_ipa, \
+             patch("server.tempfile.NamedTemporaryFile") as temporary_upload:
+            with urllib.request.urlopen(make_preflight_request(self.base), timeout=3) as response:
+                data = json.load(response)
+            request = urllib.request.Request(
+                self.base + "/launch", data=b"not an IPA", headers={
+                    "Content-Type": "application/octet-stream", "Origin": self.base,
+                }, method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(request, timeout=3)
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["launch_enabled"])
+        self.assertEqual(context.exception.code, 501)
+        self.assertIn("physical Minis", json.load(context.exception)["error"])
+        status.assert_not_called()
+        run_ipa.assert_not_called()
+        temporary_upload.assert_not_called()
+
+    def test_preflight_rejects_cross_origin_and_nonempty_body_before_running_probe(self):
+        with patch("server.get_readonly_preflight_report") as preflight:
+            for request, expected_status in (
+                (urllib.request.Request(self.base + "/preflight", method="GET"), 405),
+                (make_preflight_request(self.base, origin="https://attacker.example"), 403),
+                (make_preflight_request(self.base, data=b"untrusted", origin=self.base), 400),
+            ):
+                with self.subTest(expected_status=expected_status), \
+                     self.assertRaises(urllib.error.HTTPError) as context:
+                    urllib.request.urlopen(request, timeout=3)
+                self.assertEqual(context.exception.code, expected_status)
+            preflight.assert_not_called()
+
+    def test_home_page_exposes_one_tap_preflight_without_a_launch_control(self):
+        with urllib.request.urlopen(self.base + "/", timeout=3) as response:
+            page = response.read().decode("utf-8")
+        self.assertIn('id="run-preflight"', page)
+        self.assertIn('fetch("/preflight", { method: "POST", cache: "no-store" })', page)
+        self.assertIn("launch gate remains hard-disabled", page)
+        self.assertNotIn('fetch("/launch"', page)
 
     def test_upload_returns_inspection_report_even_when_execution_is_disabled(self):
         with tempfile.TemporaryDirectory() as directory:

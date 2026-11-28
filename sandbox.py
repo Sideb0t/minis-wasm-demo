@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ctypes
+import json
 import os
 from pathlib import Path
 import platform
@@ -23,6 +24,40 @@ import subprocess
 import sys
 import tempfile
 from typing import Callable
+
+if __name__ == "__main__" and os.geteuid() == 0 and not sys.flags.isolated:
+    raise SystemExit("Refusing root sandbox child: Python must use -I -S.")
+if __name__ == "__main__" and sys.flags.isolated:
+    _project_root = os.path.dirname(os.path.abspath(__file__))
+    if _project_root != os.path.realpath(_project_root):
+        raise SystemExit("Refusing isolated sandbox child: project path traverses symlinks.")
+    if os.geteuid() == 0:
+        if not (sys.flags.no_site and sys.flags.no_user_site and sys.flags.ignore_environment):
+            raise SystemExit("Refusing root sandbox child: Python must use -I -S.")
+        if any(name in os.environ for name in (
+            "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP",
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "TMPDIR", "TEMP", "TMP",
+        )):
+            raise SystemExit("Refusing root sandbox child: unsafe runtime override is present.")
+        _trusted_sources = [os.path.join(_project_root, name) for name in ("sandbox.py", "ipa_limits.py")]
+        _trusted_paths = list(_trusted_sources)
+        _current = _project_root
+        while True:
+            _trusted_paths.append(_current)
+            _parent = os.path.dirname(_current)
+            if _parent == _current:
+                break
+            _current = _parent
+        for _path in _trusted_paths:
+            _metadata = os.stat(_path, follow_symlinks=False)
+            if _metadata.st_uid != 0 or _metadata.st_mode & 0o022:
+                raise SystemExit("Refusing root sandbox child: project path is not root-controlled.")
+        for _source_path in _trusted_sources:
+            _source = os.stat(_source_path, follow_symlinks=False)
+            if _source.st_mode & 0o170000 != 0o100000:
+                raise SystemExit("Refusing root sandbox child: imported project sources must be regular files.")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, _project_root)
 
 from ipa_limits import MAX_ARCHIVE_ENTRY_BYTES, MAX_WORKER_OUTPUT_BYTES
 
@@ -59,6 +94,19 @@ PR_CAP_AMBIENT_CLEAR_ALL = 4
 PR_SET_SECCOMP = 22
 SECCOMP_MODE_FILTER = 2
 SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_KILL_PROCESS = 0x80000000
+PR_GET_PDEATHSIG = 2
+PR_GET_NO_NEW_PRIVS = 39
+
+PREFLIGHT_CHILD_CHECKS = (
+    ("namespaces", "Private mount/network/IPC/UTS namespaces"),
+    ("chroot", "Empty read-only chroot"),
+    ("resource_limits", "Hard and soft resource limits"),
+    ("privilege_drop", "nobody identity and empty capability sets"),
+    ("no_new_privs", "PR_SET_NO_NEW_PRIVS"),
+    ("parent_death_signal", "Parent-death SIGKILL"),
+    ("seccomp", "Deny-by-default seccomp enforcement"),
+)
 
 
 @dataclass(frozen=True)
@@ -112,23 +160,27 @@ def _prctl(option: int, arg2: int, operation: str) -> None:
         _raise_errno(operation)
 
 
+def _native_resource_limit_targets() -> tuple[tuple[int, int, str], ...]:
+    limits = [
+        (resource.RLIMIT_CORE, 0, "RLIMIT_CORE"),
+        (resource.RLIMIT_CPU, 3, "RLIMIT_CPU"),
+        (resource.RLIMIT_AS, 768 * 1024 * 1024, "RLIMIT_AS"),
+        (resource.RLIMIT_DATA, 768 * 1024 * 1024, "RLIMIT_DATA"),
+        (resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES, "RLIMIT_FSIZE"),
+        (resource.RLIMIT_NOFILE, 32, "RLIMIT_NOFILE"),
+        (resource.RLIMIT_STACK, 16 * 1024 * 1024, "RLIMIT_STACK"),
+    ]
+    if hasattr(resource, "RLIMIT_NPROC"):
+        limits.append((resource.RLIMIT_NPROC, 8, "RLIMIT_NPROC"))
+    if hasattr(resource, "RLIMIT_MEMLOCK"):
+        limits.append((resource.RLIMIT_MEMLOCK, 0, "RLIMIT_MEMLOCK"))
+    return tuple(limits)
+
+
 def _apply_resource_limits() -> None:
     """Set hard as well as soft limits; any unsupported mandatory limit fails."""
-    limits = (
-        (resource.RLIMIT_CORE, 0),
-        (resource.RLIMIT_CPU, 3),
-        (resource.RLIMIT_AS, 768 * 1024 * 1024),
-        (resource.RLIMIT_DATA, 768 * 1024 * 1024),
-        (resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES),
-        (resource.RLIMIT_NOFILE, 32),
-        (resource.RLIMIT_STACK, 16 * 1024 * 1024),
-    )
-    for limit, maximum in limits:
+    for limit, maximum, _name in _native_resource_limit_targets():
         resource.setrlimit(limit, (maximum, maximum))
-    if hasattr(resource, "RLIMIT_NPROC"):
-        resource.setrlimit(resource.RLIMIT_NPROC, (8, 8))
-    if hasattr(resource, "RLIMIT_MEMLOCK"):
-        resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
 
 
 def _drop_to_identity(uid: int, gid: int) -> None:
@@ -207,6 +259,333 @@ def _run_sandbox_probe(uid: int, gid: int) -> tuple[bool, str]:
         return True, ""
     detail = completed.stderr.decode("utf-8", "replace").strip()
     return False, detail[:240] or f"sandbox capability probe exited with {completed.returncode}"
+
+
+def _preflight_check(check_id: str, name: str, status: str, detail: str) -> dict[str, str]:
+    return {"id": check_id, "name": name, "status": status, "detail": detail}
+
+
+def _run_limits_preflight() -> str:
+    failures = []
+    verified = []
+    for limit, expected, name in _native_resource_limit_targets():
+        try:
+            resource.setrlimit(limit, (expected, expected))
+        except (OSError, ValueError) as exc:
+            failures.append(f"{name} set failed: {type(exc).__name__}: {exc}")
+        try:
+            soft, hard = resource.getrlimit(limit)
+            verified.append(f"{name} soft={soft}, hard={hard}, expected={expected}")
+            if soft != expected or hard != expected:
+                failures.append(f"{name} expected soft/hard={expected}, got {soft}/{hard}")
+        except (OSError, ValueError) as exc:
+            failures.append(f"{name} read failed: {type(exc).__name__}: {exc}")
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    return "; ".join(verified)
+
+
+def _run_chroot_preflight(probe_root: str) -> str:
+    if os.geteuid() != 0:
+        raise PermissionError("root is required by the production launcher to call chroot")
+    expected = os.stat(probe_root, follow_symlinks=False)
+    if not stat.S_ISDIR(expected.st_mode) or expected.st_uid != 0 or stat.S_IMODE(expected.st_mode) != 0o555:
+        raise PermissionError("the empty probe jail must be a root-owned directory with mode 0555")
+    os.chroot(probe_root)
+    os.chdir("/")
+    actual = os.stat("/")
+    if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+        raise PermissionError("the process root does not match the fixed empty probe jail")
+    if actual.st_uid != 0 or stat.S_IMODE(actual.st_mode) != 0o555:
+        raise PermissionError("the chroot root is not root-owned and read-only (mode 0555)")
+    return "chroot entered; / matches the temporary empty root-owned mode-0555 jail"
+
+
+def _capability_sets_are_empty() -> bool:
+    syscall_numbers = {
+        "aarch64": 90,
+        "arm64": 90,
+        "x86_64": 125,
+        "amd64": 125,
+    }
+    syscall_number = syscall_numbers.get(platform.machine().lower())
+    if syscall_number is None:
+        raise OSError(f"capget syscall number is not defined for {platform.machine()}")
+
+    class CapHeader(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int32)]
+
+    class CapData(ctypes.Structure):
+        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
+                    ("inheritable", ctypes.c_uint32)]
+
+    header = CapHeader(0x20080522, 0)  # _LINUX_CAPABILITY_VERSION_3
+    data = (CapData * 2)()
+    libc = _libc()
+    libc.syscall.restype = ctypes.c_long
+    if libc.syscall(ctypes.c_long(syscall_number), ctypes.byref(header), ctypes.byref(data)) != 0:
+        _raise_errno("read Linux capability sets with capget")
+    observed = [(item.effective, item.permitted, item.inheritable) for item in data]
+    if any(any(values) for values in observed):
+        raise PermissionError(f"effective/permitted/inheritable capability words are not empty: {observed}")
+    return True
+
+
+def _run_identity_preflight(uid: int, gid: int) -> str:
+    if uid <= 0 or gid <= 0:
+        raise PermissionError("a dedicated non-root nobody UID and GID are required")
+    _drop_to_identity(uid, gid)
+    observed = (os.getuid(), os.geteuid(), os.getgid(), os.getegid(), os.getgroups())
+    if observed != (uid, uid, gid, gid, []):
+        raise PermissionError(f"identity/group verification failed: observed {observed}")
+    _capability_sets_are_empty()
+    return f"real/effective UID={uid}, GID={gid}; supplementary groups empty; effective/permitted/inheritable capability sets empty"
+
+
+def _get_prctl_value(option: int, operation: str) -> int:
+    libc = _libc()
+    result = libc.prctl(ctypes.c_int(option), ctypes.c_ulong(0), ctypes.c_ulong(0),
+                        ctypes.c_ulong(0), ctypes.c_ulong(0))
+    if result < 0:
+        _raise_errno(operation)
+    return result
+
+
+def _run_no_new_privs_preflight() -> str:
+    _prctl(PR_SET_NO_NEW_PRIVS, 1, "set PR_SET_NO_NEW_PRIVS")
+    value = _get_prctl_value(PR_GET_NO_NEW_PRIVS, "read PR_GET_NO_NEW_PRIVS")
+    if value != 1:
+        raise PermissionError(f"PR_GET_NO_NEW_PRIVS returned {value}, expected 1")
+    return "PR_SET_NO_NEW_PRIVS succeeded; PR_GET_NO_NEW_PRIVS returned 1"
+
+
+def _run_parent_death_signal_preflight(supervisor_pid: int) -> str:
+    if os.getppid() != supervisor_pid:
+        raise RuntimeError("the preflight supervisor exited before the child setup completed")
+    _prctl(PR_SET_PDEATHSIG, signal.SIGKILL, "set PR_SET_PDEATHSIG")
+    observed = ctypes.c_int(0)
+    libc = _libc()
+    if libc.prctl(ctypes.c_int(PR_GET_PDEATHSIG), ctypes.byref(observed), ctypes.c_ulong(0),
+                  ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+        _raise_errno("read PR_GET_PDEATHSIG")
+    if observed.value != signal.SIGKILL:
+        raise PermissionError(f"PR_GET_PDEATHSIG returned {observed.value}, expected SIGKILL")
+    if os.getppid() != supervisor_pid:
+        raise RuntimeError("the preflight supervisor exited during child setup")
+    return "PR_SET_PDEATHSIG succeeded; PR_GET_PDEATHSIG returned SIGKILL"
+
+
+def _install_fixed_deny_by_default_filter() -> tuple[int, int]:
+    """Install the production helper's allowlist for the current Linux ABI."""
+    profiles = {
+        "aarch64": (0xC00000B7, {"write": 64, "exit": 93, "exit_group": 94, "rt_sigreturn": 139}, 172),
+        "arm64": (0xC00000B7, {"write": 64, "exit": 93, "exit_group": 94, "rt_sigreturn": 139}, 172),
+        "x86_64": (0xC000003E, {"write": 1, "exit": 60, "exit_group": 231, "rt_sigreturn": 15}, 39),
+        "amd64": (0xC000003E, {"write": 1, "exit": 60, "exit_group": 231, "rt_sigreturn": 15}, 39),
+    }
+    machine = platform.machine().lower()
+    profile = profiles.get(machine)
+    if profile is None:
+        raise OSError(f"the fixed production seccomp allowlist is not defined for {machine}")
+    audit_arch, syscalls, denied_syscall = profile
+
+    class SockFilter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+
+    class SockFprog(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ushort), ("filters", ctypes.POINTER(SockFilter))]
+
+    BPF_LD_W_ABS = 0x20
+    BPF_JMP_JEQ_K = 0x15
+    BPF_RET_K = 0x06
+    instructions = (SockFilter * 13)(
+        SockFilter(BPF_LD_W_ABS, 0, 0, 4),  # seccomp_data.arch
+        SockFilter(BPF_JMP_JEQ_K, 1, 0, audit_arch),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+        SockFilter(BPF_LD_W_ABS, 0, 0, 0),  # seccomp_data.nr
+        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["write"]),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["exit"]),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["exit_group"]),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["rt_sigreturn"]),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+    )
+    program = SockFprog(len(instructions), ctypes.cast(instructions, ctypes.POINTER(SockFilter)))
+    libc = _libc()
+    if libc.prctl(ctypes.c_int(PR_SET_SECCOMP), ctypes.c_ulong(SECCOMP_MODE_FILTER),
+                  ctypes.byref(program), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+        _raise_errno("install fixed deny-by-default seccomp filter")
+    return denied_syscall, audit_arch
+
+
+def _write_preflight_line(payload: dict) -> None:
+    os.write(1, json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n")
+
+
+def _diagnostic_probe_child(uid: int, gid: int, probe_root: str) -> int:
+    """Fixed no-op kernel probe; it never accepts or opens an IPA/Mach-O input."""
+    supervisor_pid = os.getppid()
+    checks = []
+    steps = (
+        ("namespaces", "Private mount/network/IPC/UTS namespaces",
+         lambda: (_unshare_and_make_mounts_private(), _verify_private_namespaces(supervisor_pid),
+                  "unshared mount/network/IPC/UTS namespaces; mount propagation set private and all four namespace IDs differ from supervisor")[-1]),
+        ("chroot", "Empty read-only chroot", lambda: _run_chroot_preflight(probe_root)),
+        ("resource_limits", "Hard and soft resource limits", _run_limits_preflight),
+        ("privilege_drop", "nobody identity and empty capability sets", lambda: _run_identity_preflight(uid, gid)),
+        ("no_new_privs", "PR_SET_NO_NEW_PRIVS", _run_no_new_privs_preflight),
+        ("parent_death_signal", "Parent-death SIGKILL", lambda: _run_parent_death_signal_preflight(supervisor_pid)),
+    )
+    for check_id, name, operation in steps:
+        try:
+            checks.append(_preflight_check(check_id, name, "pass", operation()))
+        except Exception as exc:
+            checks.append(_preflight_check(
+                check_id, name, "fail", f"{type(exc).__name__}: {exc}"
+            ))
+    _write_preflight_line({"checks": checks})
+
+    try:
+        denied_syscall, audit_arch = _install_fixed_deny_by_default_filter()
+    except Exception as exc:
+        _write_preflight_line({"seccomp": _preflight_check(
+            "seccomp", "Deny-by-default seccomp enforcement", "fail",
+            f"{type(exc).__name__}: {exc}"
+        )})
+        return 1
+
+    _write_preflight_line({"seccomp": _preflight_check(
+        "seccomp", "Deny-by-default seccomp enforcement", "armed",
+        f"fixed allowlist installed for audit architecture 0x{audit_arch:08x}; checking that syscall {denied_syscall} is killed"
+    )})
+    libc = _libc()
+    libc.syscall.restype = ctypes.c_long
+    libc.syscall(ctypes.c_long(denied_syscall))
+    _write_preflight_line({"seccomp": _preflight_check(
+        "seccomp", "Deny-by-default seccomp enforcement", "fail",
+        "a fixed forbidden getpid syscall returned instead of being killed"
+    )})
+    os._exit(1)
+
+
+def _run_diagnostic_probe(uid: int, gid: int) -> list[dict[str, str]]:
+    names = dict(PREFLIGHT_CHILD_CHECKS)
+    empty_results = [
+        _preflight_check(check_id, name, "not_run", "the fixed probe did not return a complete result")
+        for check_id, name in PREFLIGHT_CHILD_CHECKS
+    ]
+    try:
+        with tempfile.TemporaryDirectory(prefix="open-minis-readonly-preflight-") as probe_root:
+            os.chmod(probe_root, 0o555)
+            completed = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
+                 "--diagnostic-probe", str(uid), str(gid), probe_root],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env={"PATH": os.defpath, "LC_ALL": "C"},
+                close_fds=True,
+                timeout=7,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        return [_preflight_check(check_id, names[check_id], "fail", f"could not complete fixed probe: {detail}")
+                for check_id, _name in PREFLIGHT_CHILD_CHECKS]
+
+    parsed_checks = {}
+    seccomp = None
+    try:
+        for raw_line in completed.stdout.splitlines():
+            event = json.loads(raw_line.decode("ascii"))
+            for item in event.get("checks", []):
+                parsed_checks[item["id"]] = item
+            if "seccomp" in event:
+                seccomp = event["seccomp"]
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        detail = f"fixed probe returned invalid diagnostics: {type(exc).__name__}: {exc}"
+        return [_preflight_check(check_id, names[check_id], "fail", detail)
+                for check_id, _name in PREFLIGHT_CHILD_CHECKS]
+
+    if seccomp and seccomp.get("status") == "armed" and completed.returncode == -signal.SIGSYS:
+        seccomp = _preflight_check(
+            "seccomp", "Deny-by-default seccomp enforcement", "pass",
+            "fixed deny-by-default allowlist installed; a harmless forbidden getpid syscall was terminated with SIGSYS"
+        )
+    elif seccomp and seccomp.get("status") == "armed":
+        seccomp = _preflight_check(
+            "seccomp", "Deny-by-default seccomp enforcement", "fail",
+            f"filter was installed but the forbidden syscall was not terminated as expected (child exit {completed.returncode})"
+        )
+    if seccomp:
+        parsed_checks["seccomp"] = seccomp
+    elif completed.returncode < 0 and -completed.returncode == signal.SIGSYS:
+        parsed_checks["seccomp"] = _preflight_check(
+            "seccomp", "Deny-by-default seccomp enforcement", "fail",
+            "the child was killed by SIGSYS before it reported that the fixed filter was installed"
+        )
+    elif completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()[:240]
+        parsed_checks["seccomp"] = _preflight_check(
+            "seccomp", "Deny-by-default seccomp enforcement", "fail",
+            detail or f"fixed probe exited with status {completed.returncode}"
+        )
+
+    results = []
+    for fallback in empty_results:
+        result = parsed_checks.get(fallback["id"], fallback)
+        results.append({
+            "id": fallback["id"], "name": fallback["name"],
+            "status": result.get("status", "fail"), "detail": result.get("detail", "no detail returned"),
+        })
+    return results
+
+
+def get_readonly_preflight_report() -> dict:
+    """Report the current host's isolation primitives without enabling native launch."""
+    system = platform.system()
+    machine = platform.machine()
+    is_linux_arm64 = system.lower() == "linux" and machine.lower() in ("aarch64", "arm64")
+    checks = [_preflight_check(
+        "platform", "Native target platform", "pass" if is_linux_arm64 else "fail",
+        f"detected {system}/{machine}; production native execution requires Linux/AArch64"
+    )]
+    uid = gid = 0
+    try:
+        identity = pwd.getpwnam("nobody")
+        if identity.pw_uid > 0 and identity.pw_gid > 0:
+            uid, gid = identity.pw_uid, identity.pw_gid
+            checks.append(_preflight_check(
+                "sandbox_account", "Dedicated nobody account", "pass",
+                f"nobody UID={uid}, GID={gid}"
+            ))
+        else:
+            checks.append(_preflight_check(
+                "sandbox_account", "Dedicated nobody account", "fail",
+                f"nobody must have non-root UID/GID; found UID={identity.pw_uid}, GID={identity.pw_gid}"
+            ))
+    except KeyError:
+        checks.append(_preflight_check(
+            "sandbox_account", "Dedicated nobody account", "fail", "the system account 'nobody' is missing"
+        ))
+
+    if system.lower() == "linux":
+        checks.extend(_run_diagnostic_probe(uid, gid))
+    else:
+        checks.extend(_preflight_check(check_id, name, "not_run", "the disposable kernel probe requires Linux")
+                      for check_id, name in PREFLIGHT_CHILD_CHECKS)
+    ready = all(item["status"] == "pass" for item in checks)
+    return {
+        "ok": ready,
+        "checks": checks,
+        "host": {"system": system, "architecture": machine, "effective_uid": os.geteuid()},
+        "launch_enabled": False,
+        "message": "Isolation preflight checks the current host only. Native launch remains hard-disabled; passing this probe does not validate the full launcher or a physical Minis device.",
+    }
 
 
 def _is_static_aarch64_elf(path: str | os.PathLike[str]) -> bool:
@@ -453,13 +832,19 @@ def stage_jail_files(helper_path: str | os.PathLike[str], image_path: str | os.P
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 5 or argv[1] != "--probe":
+    if len(argv) == 5 and argv[1] == "--probe":
+        try:
+            uid, gid = int(argv[2]), int(argv[3])
+        except ValueError:
+            return 2
+        return _preflight_child(uid, gid, argv[4])
+    if len(argv) != 5 or argv[1] != "--diagnostic-probe":
         return 2
     try:
         uid, gid = int(argv[2]), int(argv[3])
     except ValueError:
         return 2
-    return _preflight_child(uid, gid, argv[4])
+    return _diagnostic_probe_child(uid, gid, argv[4])
 
 
 if __name__ == "__main__":
