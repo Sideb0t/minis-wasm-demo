@@ -51,7 +51,7 @@
     <h2 id="launch-heading">Native app execution</h2>
     <p class="warning"><strong>Disabled and not enabled by this check.</strong> This prototype does not launch uploaded IPA files from the web page. The <code>/launch</code> endpoint remains hard-disabled even if this preflight passes or an environment opt-in is set.</p>
     <p class="note">A same-origin check is only a browser CSRF mitigation; it does not authenticate another local process. Even with the opt-in flag, the server refuses execution if it cannot create private mount/network/IPC/UTS namespaces, a minimal chroot, a dedicated unprivileged identity, hard resource limits, <code>no_new_privs</code>, and the helper's deny-by-default seccomp filter. This is not LiveContainer or a general iOS runtime.</p>
-    <p>Run a fixed, harmless isolation preflight on this host. It does not ask for or read an IPA, does not execute a user-supplied binary, and removes its temporary empty jail after the check.</p>
+    <p>Run a fixed, harmless isolation preflight on this host. It does not ask for or read an IPA, does not execute a user-supplied binary, and removes its temporary empty jail after the check. Mount, network, IPC, and UTS namespace flags are tested independently; results include errno, prctl/seccomp ABI details where relevant, and available <code>/proc/self/status</code> fields (<code>Seccomp</code>, <code>NoNewPrivs</code>, and capabilities) to help diagnose kernel or container restrictions.</p>
     <button id="run-preflight" type="button">Check this host's isolation</button>
     <output id="preflight-status" aria-live="polite">No preflight has been run.</output>
     <div id="preflight-report" class="report" aria-live="polite"></div>

@@ -2,6 +2,8 @@
 """Tests for native execution's fail-closed sandbox controls."""
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import os
 import stat
@@ -47,7 +49,8 @@ class SandboxPolicyTests(unittest.TestCase):
         ]
         armed = {"seccomp": {
             "id": "seccomp", "name": "Deny-by-default seccomp enforcement",
-            "status": "armed", "detail": "fixed filter installed",
+            "status": "armed",
+            "detail": "fixed filter installed; seccomp ABI layout verified; /proc/self/status: Seccomp=2, CapEff=0000000000000000",
         }}
         output = (json.dumps({"checks": before_seccomp}) + "\n" + json.dumps(armed) + "\n").encode()
         with tempfile.TemporaryDirectory() as probe_root, patch("sandbox.subprocess.run", return_value=SimpleNamespace(
@@ -57,6 +60,8 @@ class SandboxPolicyTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in checks[:-1]], ["pass"] * (len(checks) - 1))
         self.assertEqual(checks[-1]["status"], "pass")
         self.assertIn("terminated with SIGSYS", checks[-1]["detail"])
+        self.assertIn("Seccomp=2", checks[-1]["detail"])
+        self.assertIn("CapEff=0000000000000000", checks[-1]["detail"])
 
         with tempfile.TemporaryDirectory() as probe_root, patch("sandbox.subprocess.run", return_value=SimpleNamespace(
             returncode=0, stdout=output, stderr=b""
@@ -64,6 +69,83 @@ class SandboxPolicyTests(unittest.TestCase):
             checks = sandbox._run_diagnostic_probe(65534, 65534)
         self.assertEqual(checks[-1]["status"], "fail")
         self.assertIn("not terminated", checks[-1]["detail"])
+
+    def test_prctl_declares_int_option_and_passes_native_unsigned_long_words(self):
+        class FakePrctl:
+            def __call__(self, *args):
+                self.args = args
+                return 0
+
+        fake = FakePrctl()
+        with patch("sandbox._libc", return_value=SimpleNamespace(prctl=fake)):
+            sandbox._prctl(sandbox.PR_SET_NO_NEW_PRIVS, 1, "set NNP")
+        self.assertEqual(fake.argtypes, [ctypes.c_int])
+        self.assertIs(fake.restype, ctypes.c_int)
+        self.assertIsInstance(fake.args[0], ctypes.c_int)
+        self.assertTrue(all(isinstance(value, ctypes.c_ulong) for value in fake.args[1:]))
+        self.assertEqual(fake.args[1].value, 1)
+        self.assertEqual(ctypes.sizeof(ctypes.c_ulong), ctypes.sizeof(ctypes.c_void_p))
+
+    def test_seccomp_struct_layout_matches_linux_sock_filter_and_sock_fprog(self):
+        pointer_alignment = ctypes.alignment(ctypes.c_void_p)
+        expected_filters_offset = (ctypes.sizeof(ctypes.c_ushort) + pointer_alignment - 1) // pointer_alignment * pointer_alignment
+        expected_fprog_alignment = max(ctypes.alignment(ctypes.c_ushort), pointer_alignment)
+        expected_fprog_size = (expected_filters_offset + ctypes.sizeof(ctypes.c_void_p) + expected_fprog_alignment - 1) // expected_fprog_alignment * expected_fprog_alignment
+        self.assertEqual(ctypes.sizeof(sandbox._SockFilter), 8)
+        self.assertEqual(sandbox._SockFprog.length.offset, 0)
+        self.assertEqual(sandbox._SockFprog.filters.offset, expected_filters_offset)
+        self.assertEqual(ctypes.sizeof(sandbox._SockFprog), expected_fprog_size)
+        self.assertIn("sock_fprog.filters offset=", sandbox._seccomp_abi_detail())
+
+    def test_namespace_preflight_runs_each_flag_independently_and_keeps_other_results(self):
+        attempted = []
+
+        def unshare(flag, namespace):
+            attempted.append((flag, namespace))
+            if namespace == "net":
+                raise OSError(errno.ENOSYS, "namespace unsupported")
+
+        with patch("sandbox._unshare_single_namespace", side_effect=unshare), \
+             patch("sandbox._verify_single_private_namespace", side_effect=lambda _pid, namespace: f"{namespace} ID differs"), \
+             patch("sandbox._set_mount_propagation_private") as make_private, \
+             patch("sandbox._proc_status_snapshot", return_value="/proc/self/status: Seccomp=0, NoNewPrivs=0, CapEff=0"):
+            checks = []
+            sandbox._run_namespace_preflights(checks, 4321, 99)
+        self.assertEqual([check["id"] for check in checks], [item[0] for item in sandbox.NAMESPACE_PREFLIGHTS])
+        self.assertEqual([check["status"] for check in checks], ["pass", "fail", "pass", "pass"])
+        self.assertEqual(attempted, [(item[2], item[3]) for item in sandbox.NAMESPACE_PREFLIGHTS])
+        make_private.assert_called_once()
+        self.assertIn("errno=38 (ENOSYS)", checks[1]["detail"])
+        self.assertIn("Seccomp=0", checks[1]["detail"])
+
+    def test_proc_status_parser_keeps_seccomp_nnp_and_all_capability_fields(self):
+        parsed = sandbox._parse_proc_status("""Name:\tprobe
+Seccomp:\t2
+NoNewPrivs:\t1
+CapInh:\t0000000000000000
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+CapBnd:\t000001ffffffffff
+CapAmb:\t0000000000000000
+VmRSS:\t12 kB
+""")
+        self.assertEqual(parsed["Seccomp"], "2")
+        self.assertEqual(parsed["NoNewPrivs"], "1")
+        self.assertEqual(parsed["CapBnd"], "000001ffffffffff")
+        self.assertNotIn("VmRSS", parsed)
+
+    def test_failed_diagnostic_step_includes_errno_and_live_proc_fields(self):
+        checks = []
+
+        def fail():
+            raise OSError(errno.ENOSYS, "test syscall not implemented")
+
+        sandbox._record_preflight_check(checks, "namespace_network", "Private network namespace", fail, None)
+        detail = checks[0]["detail"]
+        self.assertIn("errno=38 (ENOSYS)", detail)
+        self.assertIn("Seccomp=", detail)
+        self.assertIn("NoNewPrivs=", detail)
+        self.assertIn("CapEff=", detail)
 
     def test_positive_preflight_report_still_keeps_native_launch_disabled(self):
         child_checks = [

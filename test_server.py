@@ -133,7 +133,8 @@ class LocalServerTests(unittest.TestCase):
         with urllib.request.urlopen(make_preflight_request(self.base), timeout=10) as response:
             report = json.load(response)
         expected_ids = {
-            "platform", "sandbox_account", "namespaces", "chroot", "resource_limits",
+            "platform", "sandbox_account", "namespace_mount", "namespace_network",
+            "namespace_ipc", "namespace_uts", "chroot", "resource_limits",
             "privilege_drop", "no_new_privs", "parent_death_signal", "seccomp",
         }
         self.assertIsInstance(report["ok"], bool)

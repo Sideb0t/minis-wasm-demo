@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -98,8 +99,14 @@ SECCOMP_RET_KILL_PROCESS = 0x80000000
 PR_GET_PDEATHSIG = 2
 PR_GET_NO_NEW_PRIVS = 39
 
-PREFLIGHT_CHILD_CHECKS = (
-    ("namespaces", "Private mount/network/IPC/UTS namespaces"),
+NAMESPACE_PREFLIGHTS = (
+    ("namespace_mount", "Private mount namespace and propagation", CLONE_NEWNS, "mnt"),
+    ("namespace_network", "Private network namespace", CLONE_NEWNET, "net"),
+    ("namespace_ipc", "Private IPC namespace", CLONE_NEWIPC, "ipc"),
+    ("namespace_uts", "Private UTS namespace", CLONE_NEWUTS, "uts"),
+)
+
+PREFLIGHT_CHILD_CHECKS = tuple((check_id, name) for check_id, name, _flag, _namespace in NAMESPACE_PREFLIGHTS) + (
     ("chroot", "Empty read-only chroot"),
     ("resource_limits", "Hard and soft resource limits"),
     ("privilege_drop", "nobody identity and empty capability sets"),
@@ -107,6 +114,15 @@ PREFLIGHT_CHILD_CHECKS = (
     ("parent_death_signal", "Parent-death SIGKILL"),
     ("seccomp", "Deny-by-default seccomp enforcement"),
 )
+
+
+class _SockFilter(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_ushort), ("filters", ctypes.POINTER(_SockFilter))]
 
 
 @dataclass(frozen=True)
@@ -128,7 +144,77 @@ def _libc():
 
 def _raise_errno(operation: str) -> None:
     error_number = ctypes.get_errno()
-    raise OSError(error_number, f"{operation}: {os.strerror(error_number)}")
+    error_name = errno.errorcode.get(error_number, "UNKNOWN")
+    raise OSError(error_number, f"{operation}: {os.strerror(error_number)} (errno={error_number} {error_name})")
+
+
+def _prctl_function():
+    """Declare prctl's fixed argument and pass each variadic word with its native ABI type."""
+    function = _libc().prctl
+    function.argtypes = [ctypes.c_int]
+    function.restype = ctypes.c_int
+    return function
+
+
+def _prctl_abi_detail() -> str:
+    return (f"prctl ABI widths: int={ctypes.sizeof(ctypes.c_int)}, "
+            f"unsigned long={ctypes.sizeof(ctypes.c_ulong)}, pointer={ctypes.sizeof(ctypes.c_void_p)} bytes")
+
+
+def _seccomp_abi_detail() -> str:
+    return (f"seccomp ABI layout: sock_filter={ctypes.sizeof(_SockFilter)} bytes, "
+            f"sock_fprog={ctypes.sizeof(_SockFprog)} bytes, "
+            f"sock_fprog.filters offset={_SockFprog.filters.offset}; {_prctl_abi_detail()}")
+
+
+PROC_STATUS_FIELDS = ("Seccomp", "NoNewPrivs", "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+
+
+def _parse_proc_status(data: str) -> dict[str, str]:
+    wanted = set(PROC_STATUS_FIELDS)
+    values = {}
+    for line in data.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and (key in wanted or key.startswith("Cap")):
+            values[key] = value.strip()
+    return values
+
+
+def _proc_status_snapshot(status_fd: int | None) -> str:
+    try:
+        if status_fd is None:
+            with open("/proc/self/status", "r", encoding="ascii") as status_file:
+                fields = _parse_proc_status(status_file.read())
+        else:
+            os.lseek(status_fd, 0, os.SEEK_SET)
+            payload = bytearray()
+            while len(payload) < 16384:
+                block = os.read(status_fd, 16384 - len(payload))
+                if not block:
+                    break
+                payload.extend(block)
+            fields = _parse_proc_status(payload.decode("ascii", "replace"))
+    except OSError as exc:
+        return f"/proc/self/status unavailable: {type(exc).__name__}: {exc}"
+    if not fields:
+        return "/proc/self/status did not include Seccomp, NoNewPrivs, or capability fields"
+    ordered = [f"{name}={fields[name]}" for name in PROC_STATUS_FIELDS if name in fields]
+    return "/proc/self/status: " + ", ".join(ordered)
+
+
+def _exception_detail(exc: Exception) -> str:
+    detail = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, OSError) and exc.errno is not None and f"errno={exc.errno}" not in detail:
+        detail += f"; errno={exc.errno} ({errno.errorcode.get(exc.errno, 'UNKNOWN')})"
+    return detail
+
+
+def _annotate_preflight_detail(detail: str, check_id: str, status_fd: int | None) -> str:
+    if check_id in {"privilege_drop", "no_new_privs", "parent_death_signal"}:
+        detail += f"; {_prctl_abi_detail()}"
+    if check_id == "seccomp":
+        detail += f"; {_seccomp_abi_detail()}"
+    return f"{detail}; {_proc_status_snapshot(status_fd)}"
 
 
 def _unshare_and_make_mounts_private() -> None:
@@ -144,6 +230,25 @@ def _unshare_and_make_mounts_private() -> None:
         _raise_errno("make sandbox mount propagation private")
 
 
+def _unshare_single_namespace(flag: int, namespace: str) -> None:
+    unshare = _libc().unshare
+    unshare.argtypes = [ctypes.c_int]
+    unshare.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if unshare(ctypes.c_int(flag)) != 0:
+        _raise_errno(f"unshare {namespace} namespace (flag=0x{flag:08x})")
+
+
+def _set_mount_propagation_private() -> None:
+    mount = _libc().mount
+    mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                      ctypes.c_ulong, ctypes.c_void_p]
+    mount.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if mount(None, b"/", None, ctypes.c_ulong(MS_REC | MS_PRIVATE), None) != 0:
+        _raise_errno("make diagnostic mount propagation private")
+
+
 def _verify_private_namespaces(supervisor_pid: int) -> None:
     """Attest that this exact child differs from its supervisor in each namespace."""
     for namespace in ("mnt", "net", "ipc", "uts"):
@@ -153,10 +258,19 @@ def _verify_private_namespaces(supervisor_pid: int) -> None:
             raise PermissionError(f"child did not enter a private {namespace} namespace")
 
 
+def _verify_single_private_namespace(supervisor_pid: int, namespace: str) -> str:
+    child = os.stat(f"/proc/self/ns/{namespace}")
+    supervisor = os.stat(f"/proc/{supervisor_pid}/ns/{namespace}")
+    if (child.st_dev, child.st_ino) == (supervisor.st_dev, supervisor.st_ino):
+        raise PermissionError(f"child did not enter a private {namespace} namespace")
+    return f"child namespace ID differs from supervisor for {namespace}"
+
+
 def _prctl(option: int, arg2: int, operation: str) -> None:
-    libc = _libc()
-    if libc.prctl(ctypes.c_int(option), ctypes.c_ulong(arg2), ctypes.c_ulong(0),
-                  ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+    prctl = _prctl_function()
+    ctypes.set_errno(0)
+    if prctl(ctypes.c_int(option), ctypes.c_ulong(arg2), ctypes.c_ulong(0),
+             ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
         _raise_errno(operation)
 
 
@@ -201,21 +315,14 @@ def _set_no_new_privs_and_probe_seccomp() -> None:
     """Exercise kernel seccomp support in a disposable preflight process."""
     _prctl(PR_SET_NO_NEW_PRIVS, 1, "set PR_SET_NO_NEW_PRIVS")
 
-    class SockFilter(ctypes.Structure):
-        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
-                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
-
-    class SockFprog(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_ushort),
-                    ("filters", ctypes.POINTER(SockFilter))]
-
     # A one-instruction allow-all filter is used only in this disposable probe;
     # the native C helper installs its own deny-by-default filter before entry.
-    instructions = (SockFilter * 1)(SockFilter(0x06, 0, 0, SECCOMP_RET_ALLOW))
-    program = SockFprog(1, ctypes.cast(instructions, ctypes.POINTER(SockFilter)))
-    libc = _libc()
-    if libc.prctl(ctypes.c_int(PR_SET_SECCOMP), ctypes.c_ulong(SECCOMP_MODE_FILTER),
-                  ctypes.byref(program), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+    instructions = (_SockFilter * 1)(_SockFilter(0x06, 0, 0, SECCOMP_RET_ALLOW))
+    program = _SockFprog(1, ctypes.cast(instructions, ctypes.POINTER(_SockFilter)))
+    prctl = _prctl_function()
+    ctypes.set_errno(0)
+    if prctl(ctypes.c_int(PR_SET_SECCOMP), ctypes.c_ulong(SECCOMP_MODE_FILTER),
+             ctypes.byref(program), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
         _raise_errno("install seccomp filter in sandbox probe")
 
 
@@ -301,6 +408,56 @@ def _run_chroot_preflight(probe_root: str) -> str:
     return "chroot entered; / matches the temporary empty root-owned mode-0555 jail"
 
 
+def _run_single_namespace_preflight(supervisor_pid: int, flag: int, namespace: str) -> str:
+    _unshare_single_namespace(flag, namespace)
+    detail = _verify_single_private_namespace(supervisor_pid, namespace)
+    if namespace == "mnt":
+        _set_mount_propagation_private()
+        detail += "; mount propagation set private"
+    return detail
+
+
+def _record_preflight_check(checks: list[dict[str, str]], check_id: str, name: str,
+                            operation: Callable[[], str], status_fd: int | None) -> None:
+    try:
+        detail = operation()
+        status = "pass"
+    except Exception as exc:
+        detail = _exception_detail(exc)
+        status = "fail"
+    checks.append(_preflight_check(
+        check_id, name, status, _annotate_preflight_detail(detail, check_id, status_fd)
+    ))
+
+
+def _run_namespace_preflights(checks: list[dict[str, str]], supervisor_pid: int,
+                              status_fd: int | None) -> None:
+    for check_id, name, flag, namespace in NAMESPACE_PREFLIGHTS:
+        _record_preflight_check(
+            checks, check_id, name,
+            lambda flag=flag, namespace=namespace: _run_single_namespace_preflight(
+                supervisor_pid, flag, namespace
+            ),
+            status_fd,
+        )
+
+
+def _proc_status_after_seccomp_install(detail: str) -> str:
+    """Report proc status with Seccomp=2 after successful installation, without a denied read."""
+    if detail.startswith("/proc/self/status: "):
+        if "Seccomp=" in detail:
+            values = detail.split(", ")
+            for index, value in enumerate(values):
+                if value.startswith("Seccomp="):
+                    values[index] = "Seccomp=2"
+                    break
+            detail = ", ".join(values)
+        else:
+            detail += ", Seccomp=2"
+        return detail + " (mode 2 follows successful filter installation)"
+    return detail + "; successful filter installation establishes Seccomp mode 2"
+
+
 def _capability_sets_are_empty() -> bool:
     syscall_numbers = {
         "aarch64": 90,
@@ -343,9 +500,10 @@ def _run_identity_preflight(uid: int, gid: int) -> str:
 
 
 def _get_prctl_value(option: int, operation: str) -> int:
-    libc = _libc()
-    result = libc.prctl(ctypes.c_int(option), ctypes.c_ulong(0), ctypes.c_ulong(0),
-                        ctypes.c_ulong(0), ctypes.c_ulong(0))
+    prctl = _prctl_function()
+    ctypes.set_errno(0)
+    result = prctl(ctypes.c_int(option), ctypes.c_ulong(0), ctypes.c_ulong(0),
+                   ctypes.c_ulong(0), ctypes.c_ulong(0))
     if result < 0:
         _raise_errno(operation)
     return result
@@ -364,9 +522,10 @@ def _run_parent_death_signal_preflight(supervisor_pid: int) -> str:
         raise RuntimeError("the preflight supervisor exited before the child setup completed")
     _prctl(PR_SET_PDEATHSIG, signal.SIGKILL, "set PR_SET_PDEATHSIG")
     observed = ctypes.c_int(0)
-    libc = _libc()
-    if libc.prctl(ctypes.c_int(PR_GET_PDEATHSIG), ctypes.byref(observed), ctypes.c_ulong(0),
-                  ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+    prctl = _prctl_function()
+    ctypes.set_errno(0)
+    if prctl(ctypes.c_int(PR_GET_PDEATHSIG), ctypes.byref(observed), ctypes.c_ulong(0),
+             ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
         _raise_errno("read PR_GET_PDEATHSIG")
     if observed.value != signal.SIGKILL:
         raise PermissionError(f"PR_GET_PDEATHSIG returned {observed.value}, expected SIGKILL")
@@ -389,35 +548,29 @@ def _install_fixed_deny_by_default_filter() -> tuple[int, int]:
         raise OSError(f"the fixed production seccomp allowlist is not defined for {machine}")
     audit_arch, syscalls, denied_syscall = profile
 
-    class SockFilter(ctypes.Structure):
-        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
-                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
-
-    class SockFprog(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_ushort), ("filters", ctypes.POINTER(SockFilter))]
-
     BPF_LD_W_ABS = 0x20
     BPF_JMP_JEQ_K = 0x15
     BPF_RET_K = 0x06
-    instructions = (SockFilter * 13)(
-        SockFilter(BPF_LD_W_ABS, 0, 0, 4),  # seccomp_data.arch
-        SockFilter(BPF_JMP_JEQ_K, 1, 0, audit_arch),
-        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
-        SockFilter(BPF_LD_W_ABS, 0, 0, 0),  # seccomp_data.nr
-        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["write"]),
-        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
-        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["exit"]),
-        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
-        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["exit_group"]),
-        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
-        SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["rt_sigreturn"]),
-        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
-        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+    instructions = (_SockFilter * 13)(
+        _SockFilter(BPF_LD_W_ABS, 0, 0, 4),  # seccomp_data.arch
+        _SockFilter(BPF_JMP_JEQ_K, 1, 0, audit_arch),
+        _SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+        _SockFilter(BPF_LD_W_ABS, 0, 0, 0),  # seccomp_data.nr
+        _SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["write"]),
+        _SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        _SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["exit"]),
+        _SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        _SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["exit_group"]),
+        _SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        _SockFilter(BPF_JMP_JEQ_K, 0, 1, syscalls["rt_sigreturn"]),
+        _SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        _SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
     )
-    program = SockFprog(len(instructions), ctypes.cast(instructions, ctypes.POINTER(SockFilter)))
-    libc = _libc()
-    if libc.prctl(ctypes.c_int(PR_SET_SECCOMP), ctypes.c_ulong(SECCOMP_MODE_FILTER),
-                  ctypes.byref(program), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+    program = _SockFprog(len(instructions), ctypes.cast(instructions, ctypes.POINTER(_SockFilter)))
+    prctl = _prctl_function()
+    ctypes.set_errno(0)
+    if prctl(ctypes.c_int(PR_SET_SECCOMP), ctypes.c_ulong(SECCOMP_MODE_FILTER),
+             ctypes.byref(program), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
         _raise_errno("install fixed deny-by-default seccomp filter")
     return denied_syscall, audit_arch
 
@@ -430,10 +583,12 @@ def _diagnostic_probe_child(uid: int, gid: int, probe_root: str) -> int:
     """Fixed no-op kernel probe; it never accepts or opens an IPA/Mach-O input."""
     supervisor_pid = os.getppid()
     checks = []
+    try:
+        status_fd = os.open("/proc/self/status", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        status_fd = None
+    _run_namespace_preflights(checks, supervisor_pid, status_fd)
     steps = (
-        ("namespaces", "Private mount/network/IPC/UTS namespaces",
-         lambda: (_unshare_and_make_mounts_private(), _verify_private_namespaces(supervisor_pid),
-                  "unshared mount/network/IPC/UTS namespaces; mount propagation set private and all four namespace IDs differ from supervisor")[-1]),
         ("chroot", "Empty read-only chroot", lambda: _run_chroot_preflight(probe_root)),
         ("resource_limits", "Hard and soft resource limits", _run_limits_preflight),
         ("privilege_drop", "nobody identity and empty capability sets", lambda: _run_identity_preflight(uid, gid)),
@@ -441,26 +596,26 @@ def _diagnostic_probe_child(uid: int, gid: int, probe_root: str) -> int:
         ("parent_death_signal", "Parent-death SIGKILL", lambda: _run_parent_death_signal_preflight(supervisor_pid)),
     )
     for check_id, name, operation in steps:
-        try:
-            checks.append(_preflight_check(check_id, name, "pass", operation()))
-        except Exception as exc:
-            checks.append(_preflight_check(
-                check_id, name, "fail", f"{type(exc).__name__}: {exc}"
-            ))
+        _record_preflight_check(checks, check_id, name, operation, status_fd)
     _write_preflight_line({"checks": checks})
 
+    status_before_seccomp = _proc_status_snapshot(status_fd)
     try:
         denied_syscall, audit_arch = _install_fixed_deny_by_default_filter()
     except Exception as exc:
         _write_preflight_line({"seccomp": _preflight_check(
             "seccomp", "Deny-by-default seccomp enforcement", "fail",
-            f"{type(exc).__name__}: {exc}"
+            _annotate_preflight_detail(
+                _exception_detail(exc), "seccomp", status_fd
+            )
         )})
         return 1
 
     _write_preflight_line({"seccomp": _preflight_check(
         "seccomp", "Deny-by-default seccomp enforcement", "armed",
-        f"fixed allowlist installed for audit architecture 0x{audit_arch:08x}; checking that syscall {denied_syscall} is killed"
+        f"fixed allowlist installed for audit architecture 0x{audit_arch:08x}; "
+        f"checking that syscall {denied_syscall} is killed; {_seccomp_abi_detail()}; "
+        f"{_proc_status_after_seccomp_install(status_before_seccomp)}"
     )})
     libc = _libc()
     libc.syscall.restype = ctypes.c_long
@@ -514,12 +669,14 @@ def _run_diagnostic_probe(uid: int, gid: int) -> list[dict[str, str]]:
     if seccomp and seccomp.get("status") == "armed" and completed.returncode == -signal.SIGSYS:
         seccomp = _preflight_check(
             "seccomp", "Deny-by-default seccomp enforcement", "pass",
-            "fixed deny-by-default allowlist installed; a harmless forbidden getpid syscall was terminated with SIGSYS"
+            f"{seccomp.get('detail', 'fixed deny-by-default allowlist installed')}; "
+            "a harmless forbidden getpid syscall was terminated with SIGSYS"
         )
     elif seccomp and seccomp.get("status") == "armed":
         seccomp = _preflight_check(
             "seccomp", "Deny-by-default seccomp enforcement", "fail",
-            f"filter was installed but the forbidden syscall was not terminated as expected (child exit {completed.returncode})"
+            f"{seccomp.get('detail', 'filter was installed')}; forbidden syscall was not terminated "
+            f"as expected (child exit {completed.returncode})"
         )
     if seccomp:
         parsed_checks["seccomp"] = seccomp
