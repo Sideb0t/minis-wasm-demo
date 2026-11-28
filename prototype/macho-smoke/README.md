@@ -4,9 +4,11 @@ This directory is an isolated, original-code prototype. It demonstrates a narrow
 
 ## What it does
 
-`make_fixture.py` creates one synthetic, little-endian ARM64 `MH_EXECUTE` Mach-O with two page-aligned segments: `__TEXT` and `__DATA`. The file-backed text segment is 16 KiB and includes one `LC_MAIN` entry point. The data segment has 16 initialized bytes and a larger virtual size, so its remaining bytes are zero-fill. The only instructions are `movz w0, #42; ret x30`.
+`make_fixture.py` creates one synthetic, little-endian ARM64 `MH_EXECUTE` Mach-O with two page-aligned segments: `__TEXT` and `__DATA`. The file-backed text segment is 16 KiB and includes one `LC_MAIN` entry point. The data segment has 16 initialized bytes and a larger virtual size, so its remaining bytes are zero-fill. Its original entry sequence is `movz w0, #42; ret x30`.
 
-`macho_loader.c` validates the exact header, the two segment commands, their file/virtual ranges and protections, the entry offset, and the known code/data bytes. On Linux/AArch64 only, it reserves a non-executable address range, maps each segment at its relative virtual address, copies file-backed contents, keeps the `__DATA` zero-fill tail cleared, applies final per-segment protections (`__TEXT` RX and `__DATA` RW), and calls the entry. The fixture code is still whitelisted byte-for-byte; this loader will not execute arbitrary Mach-O code. On other CPUs it validates the fixture and reports `NATIVE_EXEC_SKIPPED`.
+`symbol_link.py` creates two synthetic ARM64 `MH_OBJECT` files: a caller with one undefined external `_answer` and an `ARM64_RELOC_BRANCH26`, and a provider that defines `_answer`. It accepts only that exact one-section/one-symbol shape, resolves the symbol, patches a whitelisted `B` instruction, and emits a synthetic `MH_EXECUTE` fixture. This demonstrates one static symbol resolution and one relocation; it is not a general Mach-O linker.
+
+`macho_loader.c` validates the exact header, the two segment commands, their file/virtual ranges and protections, the entry offset, and either of two byte-for-byte whitelisted code sequences: the original return-42 body or the linked tail-branch to `_answer`. On Linux/AArch64 only, it reserves a non-executable address range, maps each segment at its relative virtual address, copies file-backed contents, keeps the `__DATA` zero-fill tail cleared, applies final per-segment protections (`__TEXT` RX and `__DATA` RW), and calls the entry. It will not execute arbitrary Mach-O code. On other CPUs it validates the fixture and reports `NATIVE_EXEC_SKIPPED`.
 
 `step_test.py` checks the same narrow image layout and interprets only `MOVZ W0,#imm16` and `RET X30`. Its `MODEL_EXEC_OK` output is a software-model result, **not** native ARM64 execution and not proof of Linux mapping behavior.
 
@@ -18,17 +20,19 @@ Requires Python 3 and a C compiler such as `gcc` or `clang`:
 ./test.sh
 ```
 
-The test checks the host parser and the software interpreter, then mutates the code, overlaps the segments, and points `LC_MAIN` into `__DATA` to ensure these inputs are refused. If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, it also statically cross-compiles the loader and runs the valid fixture under **QEMU user-mode**. The expected QEMU marker is `ARM64_ENTRY_EXEC_OK result=42 segments=2 data=OK zerofill=OK`; the malformed variants must be rejected before execution. QEMU user-mode emulates an AArch64 Linux process; it is not a physical ARM64 test, not full-system iOS emulation, and not the Minis device.
+The test checks the original host parser/software interpreter, verifies successful symbol resolution plus rejection of unresolved symbols, wrong CPUs, unsupported relocations and modified code, and checks that the loader refuses overlapping segments, invalid entries and a changed linked branch. If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, it statically cross-compiles the loader and runs both safe fixtures under **QEMU user-mode**. The linked fixture must return `42` through its provider function. QEMU user-mode emulates an AArch64 Linux process; it is not a physical Minis test, full-system iOS emulation, or proof that an iOS `.app` can run.
 
 On a physical AArch64 Linux host with executable anonymous mappings permitted and a page size compatible with the fixture, the native loader can test its segment mapping/protection path. The sandbox is x86_64, so its native build reports `NATIVE_EXEC_SKIPPED`; a QEMU result is useful verification but does not replace a physical Minis test.
 
 ## Scope and safety
 
-This is a two-segment mechanics test, not a general Mach-O loader. The fixture has no imports, dyld metadata, relocations, code signature, entitlements, Objective-C/Swift runtime, thread-local variables, syscalls, process startup, iOS frameworks, UIKit, graphics, app container, or Apple services. It does not read or execute an IPA. A successful return-42 test proves only that this exact synthetic fixture's segment mapping, basic protections, zero-fill and entry call work in the tested environment. It does not demonstrate that any real iOS `.app` can run on Linux.
+This is a two-segment mechanics test plus one deliberately tiny static-linking case, not a general Mach-O loader or linker. The two object fixtures have one section and one symbol each; only one external branch relocation is supported. There are no dynamic libraries, dyld metadata/fixups, code signatures, entitlements, Objective-C/Swift runtime, thread-local variables, Darwin syscalls, process startup, iOS frameworks, UIKit, graphics, app container, or Apple services. It does not read or execute an IPA. A successful return-42 test proves only that these exact synthetic instructions, mapping, basic protections, zero-fill, symbol resolution and entry call work in the tested QEMU Linux process. It does not demonstrate that any real iOS `.app` can run on Linux.
 
-## Why the next layers remain substantial
+## Next technical barrier
 
-A real app typically brings many more load commands, segments and sections, dynamic dependencies, dyld fixups, signing/encryption details, runtime initialization and calls into Darwin/iOS frameworks. The earlier IPA inspector can identify some of these requirements, but this loader does not implement them. A real iOS app would still need a compatible Darwin/iOS runtime and system frameworks; adding a second segment does not provide those.
+A real app typically brings many more load commands, segments and sections, dynamic dependencies, dyld fixups, signing/encryption details, runtime initialization and calls into Darwin/iOS frameworks. The first next engineering layer is to inspect a real test app's main executable and dependency graph, then determine which Mach-O load commands and dyld fixups a loader would need. This repository currently implements none of that dynamic-loading path.
+
+Even a broader Mach-O loader would not by itself provide LiveContainer-like behavior on Linux. The app would also need compatible Darwin system calls, Apple runtime libraries, Objective-C/Swift initialization, UIKit and other iOS frameworks, graphics, signing-related behavior and app services. Linux Minis does not supply those iOS components. The current result is therefore only a synthetic ARM64 Linux test, not an imported or launched iOS `.app`.
 
 Henge's public source illustrates the missing layers, but is not a drop-in runtime for this target:
 

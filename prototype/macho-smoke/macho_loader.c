@@ -40,6 +40,12 @@ static const uint8_t TEST_CODE[8] = {
     0x40, 0x05, 0x80, 0x52, /* movz w0, #42 */
     0xc0, 0x03, 0x5f, 0xd6  /* ret x30 */
 };
+static const uint8_t LINKED_TEST_CODE[16] = {
+    0x02, 0x00, 0x00, 0x14, /* b from entry to the adjacent _answer body */
+    0x1f, 0x20, 0x03, 0xd5, /* nop */
+    0x40, 0x05, 0x80, 0x52, /* _answer: movz w0, #42 */
+    0xc0, 0x03, 0x5f, 0xd6  /* ret x30 */
+};
 static const uint8_t DATA_MARKER[DATA_FILESIZE] = {
     'D', 'A', 'T', 'A', '_', 'S', 'E', 'G', 'M', 'E', 'N', 'T', '_', 'O', 'K', '!'
 };
@@ -101,7 +107,8 @@ static int load_file(const char *path, uint8_t **out, size_t *size_out) {
 }
 
 static int validate_fixture(const uint8_t *image, size_t length,
-                            segment_info segments[2], uint64_t *entryoff_out) {
+                            segment_info segments[2], uint64_t *entryoff_out,
+                            const char **code_kind_out) {
     if (length != FIXTURE_BYTES)
         return fail("only the generated two-segment smoke fixture is accepted");
     if (rd32(image) != MH_MAGIC_64)
@@ -173,13 +180,19 @@ static int validate_fixture(const uint8_t *image, size_t length,
     if (entryoff != FIXTURE_ENTRY || stacksize != 0)
         return fail("unexpected LC_MAIN entry or requested stack size");
     if (entryoff < segments[0].fileoff ||
-        entryoff + sizeof TEST_CODE > segments[0].fileoff + segments[0].filesize)
+        entryoff + sizeof LINKED_TEST_CODE > segments[0].fileoff + segments[0].filesize)
         return fail("LC_MAIN does not resolve to file-backed executable __TEXT");
-    if (memcmp(image + entryoff, TEST_CODE, sizeof TEST_CODE) != 0)
+    const char *code_kind = NULL;
+    if (memcmp(image + entryoff, TEST_CODE, sizeof TEST_CODE) == 0)
+        code_kind = "direct";
+    else if (memcmp(image + entryoff, LINKED_TEST_CODE, sizeof LINKED_TEST_CODE) == 0)
+        code_kind = "symbol-linked";
+    else
         return fail("code differs from the safe return-42 fixture; refusing to execute");
     if (memcmp(image + DATA_FILEOFF, DATA_MARKER, sizeof DATA_MARKER) != 0)
         return fail("__DATA file contents differ from the generated test marker");
     *entryoff_out = entryoff;
+    *code_kind_out = code_kind;
     return 0;
 }
 
@@ -205,11 +218,13 @@ int main(int argc, char **argv) {
 
     segment_info segments[2] = {0};
     uint64_t entryoff = 0;
-    if (validate_fixture(image, length, segments, &entryoff) != 0) {
+    const char *code_kind = NULL;
+    if (validate_fixture(image, length, segments, &entryoff, &code_kind) != 0) {
         free(image);
         return 1;
     }
-    printf("MACHO_VALID format=MH_EXECUTE target=arm64 segments=2 entryoff=%llu text_bytes=%llu data_file=%llu data_vm=%llu\n",
+    printf("MACHO_VALID format=MH_EXECUTE target=arm64 segments=2 code=%s entryoff=%llu text_bytes=%llu data_file=%llu data_vm=%llu\n",
+           code_kind,
            (unsigned long long)entryoff,
            (unsigned long long)segments[0].vmsize,
            (unsigned long long)segments[1].filesize,
@@ -269,7 +284,7 @@ int main(int argc, char **argv) {
     uint64_t entry_vmaddr = segments[0].vmaddr + (entryoff - segments[0].fileoff);
     uint8_t *entry_address = memory + (entry_vmaddr - base_vmaddr);
     free(image);
-    __builtin___clear_cache((char *)entry_address, (char *)entry_address + sizeof TEST_CODE);
+    __builtin___clear_cache((char *)entry_address, (char *)entry_address + sizeof LINKED_TEST_CODE);
     typedef int (*entry_fn)(void);
     int result = ((entry_fn)entry_address)();
     munmap(memory, (size_t)image_span);
@@ -277,7 +292,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "macho_loader: ARM64 entry test returned %d, expected 42\n", result);
         return 1;
     }
-    puts("ARM64_ENTRY_EXEC_OK result=42 segments=2 data=OK zerofill=OK");
+    printf("ARM64_ENTRY_EXEC_OK result=42 segments=2 data=OK zerofill=OK code=%s\n", code_kind);
     return 0;
 #else
 #if defined(__x86_64__)
