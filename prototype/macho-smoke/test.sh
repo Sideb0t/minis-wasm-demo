@@ -71,9 +71,10 @@ if command -v "$AARCH64_CC" >/dev/null 2>&1 && command -v "$QEMU_AARCH64" >/dev/
   "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$BUILD/two-segment.macho"
   "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$BUILD/linked-symbol.macho"
   "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 \
-    "$HERE/synthetic_pair_runner.c" -o "$BUILD/synthetic_pair_runner.aarch64"
+    -DOPEN_MINIS_QEMU_FIXTURE_ONLY=1 \
+    "$HERE/app_macho_exec.c" -o "$BUILD/app_macho_exec.pair-fixture.aarch64"
   python3 "$HERE/run_synthetic_pair_qemu.py" \
-    "$BUILD/synthetic_pair_runner.aarch64" "$QEMU_AARCH64"
+    "$BUILD/app_macho_exec.pair-fixture.aarch64" "$QEMU_AARCH64"
   python3 "$HERE/make_minimal_app.py" "$BUILD/minimal-app.ipa"
   python3 - "$BUILD/minimal-app.ipa" "$BUILD/minimal-app.macho" <<'PY'
 import sys
@@ -101,6 +102,23 @@ PY
     exit 1
   fi
   echo "AARCH64_PRODUCTION_HELPER_FAIL_CLOSED_OK unsandboxed direct invocation refused"
+  python3 "$HERE/make_synthetic_dylib_pair.py" "$BUILD/pair-inputs"
+  if "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.production.aarch64" \
+      "$BUILD/pair-inputs/synthetic-main.macho" "Synthetic Pair" 3 \
+      /embedded.dylib 4 5 \
+      3>"$BUILD/production-pair-direct-result.txt" \
+      >"$BUILD/production-pair-direct-stdout.txt" \
+      2>"$BUILD/production-pair-direct-stderr.txt"; then
+    echo "FAIL: production helper accepted an unsandboxed dylib image-set invocation" >&2
+    exit 1
+  fi
+  if ! grep -E "production helper (could not verify its Linux capability sets|requires (a dropped, single-identity sandbox account|empty Linux capability sets|PR_SET_NO_NEW_PRIVS from its sandbox launcher|the sandbox parent-death signal|the configured hard and soft resource limits|an inherited root-supervisor launch socket))" \
+      "$BUILD/production-pair-direct-stderr.txt" >/dev/null; then
+    cat "$BUILD/production-pair-direct-stderr.txt" >&2
+    echo "FAIL: unsandboxed image-set invocation did not stop at the production sandbox guard" >&2
+    exit 1
+  fi
+  echo "AARCH64_PRODUCTION_PAIR_HELPER_FAIL_CLOSED_OK unsandboxed image-set invocation refused"
   "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 -DOPEN_MINIS_QEMU_FIXTURE_ONLY=1 \
     "$HERE/app_macho_exec.c" -o "$BUILD/app_macho_exec.aarch64"
   "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.aarch64" --sandbox-policy-version \
