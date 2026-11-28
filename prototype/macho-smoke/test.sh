@@ -10,6 +10,7 @@ mkdir -p "$BUILD"
 
 python3 "$HERE/make_fixture.py" "$BUILD/two-segment.macho"
 python3 "$HERE/test_symbol_link.py"
+python3 "$HERE/test_chained_fixups.py"
 "$CC" -std=c11 -Wall -Wextra -Werror -O2 "$HERE/macho_loader.c" -o "$BUILD/macho_loader"
 "$BUILD/macho_loader" "$BUILD/two-segment.macho"
 python3 "$HERE/step_test.py" "$BUILD/two-segment.macho"
