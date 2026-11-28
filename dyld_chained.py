@@ -285,14 +285,20 @@ def decode_chained_fixups(blob: bytes, segments: Sequence[SegmentImage],
 
 
 def apply_chained_fixups(blob: bytes, segments: Sequence[SegmentImage], image_base: int,
-                         symbol_addresses: Mapping[str, int]) -> list[AppliedFixup]:
+                         symbol_addresses: Mapping[str | tuple[int, str], int]) -> list[AppliedFixup]:
     """Apply the supported rebases and symbol binds to a synthetic mutable layout.
 
     All records, symbol lookups, destination mutability, and values are validated
-    before any bytes are changed. This is a test-layout operation only; it is not
-    a Mach-O loader and must not be used to launch untrusted app code.
+    before any bytes are changed. Addresses may use a symbol-name key for a
+    single-provider fixture or an ``(ordinal, symbol)`` key for distinct imports.
+    This is a test-layout operation only; it is not a Mach-O loader and must not
+    be used to launch untrusted app code.
     """
     records = decode_chained_fixups(blob, segments, image_base)
+    bind_ordinals_by_symbol: dict[str, set[int]] = {}
+    for record in records:
+        if record.kind == "bind" and record.symbol is not None and record.library_ordinal is not None:
+            bind_ordinals_by_symbol.setdefault(record.symbol, set()).add(record.library_ordinal)
     patches: list[tuple[DecodedFixup, bytearray, int, int]] = []
     for fixup in records:
         segment = segments[fixup.segment_index]
@@ -303,10 +309,19 @@ def apply_chained_fixups(blob: bytes, segments: Sequence[SegmentImage], image_ba
             value = image_base + fixup.target_offset
         else:
             assert fixup.symbol is not None
-            if fixup.symbol not in symbol_addresses:
+            ordinal_key = (fixup.library_ordinal, fixup.symbol)
+            if ordinal_key in symbol_addresses:
+                symbol_address = symbol_addresses[ordinal_key]
+            elif fixup.symbol in symbol_addresses and len(bind_ordinals_by_symbol[fixup.symbol]) == 1:
+                # Name-only maps remain convenient for single-provider fixtures.
+                symbol_address = symbol_addresses[fixup.symbol]
+            elif fixup.symbol in symbol_addresses:
+                raise ChainedFixupError(
+                    f"symbol {fixup.symbol!r} has multiple library ordinals; provide an ordinal-keyed test address"
+                )
+            else:
                 raise ChainedFixupError(f"no test address supplied for imported symbol {fixup.symbol!r}")
-            symbol_address = symbol_addresses[fixup.symbol]
-            if not isinstance(symbol_address, int):
+            if not isinstance(symbol_address, int) or isinstance(symbol_address, bool):
                 raise ChainedFixupError("test symbol addresses must be integers")
             value = symbol_address + fixup.addend
         if value < 0 or value > UINT64_MAX:
