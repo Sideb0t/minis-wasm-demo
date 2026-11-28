@@ -41,6 +41,29 @@ def _macho_with_commands(commands, trailing=b""):
     return header + command_bytes + trailing
 
 
+def _uleb128(value):
+    output = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        output.append(byte | 0x80 if value else byte)
+        if not value:
+            return bytes(output)
+
+
+def _export_trie(name, address):
+    edge = name.encode("utf-8")
+    prefix = b"\x00\x01" + edge + b"\x00"
+    child_offset = len(prefix)
+    while True:
+        root = prefix + _uleb128(child_offset)
+        if len(root) == child_offset:
+            break
+        child_offset = len(root)
+    terminal = _uleb128(0) + _uleb128(address)
+    return root + _uleb128(len(terminal)) + terminal + b"\x00"
+
+
 def make_macho(encrypted=False, dependencies=None, rpaths=(), dylib_id=None, file_type=2, cpu_type=0x0100000C):
     platform = struct.pack("<IIIIII", 0x32, 24, 2, 0x00110000, 0x00120000, 0)
     crypt = struct.pack("<IIIIII", 0x2C, 24, 0, 0, 1 if encrypted else 0, 0)
@@ -179,7 +202,7 @@ class MachOInspectorTests(unittest.TestCase):
             "size_bytes": 8,
         }])
 
-    def test_reads_classic_dyld_info_ranges_without_decoding_them(self):
+    def test_reads_classic_dyld_info_ranges_and_empty_export_table(self):
         dyld_info = struct.pack(
             "<II10I", 0x80000022, 48,
             80, 4, 84, 4, 0, 0, 0, 0, 88, 4,
@@ -196,15 +219,72 @@ class MachOInspectorTests(unittest.TestCase):
             "offset_bytes": 88,
             "size_bytes": 4,
         })
+        self.assertEqual(slice_info["dyld_fixups"]["decoded_export_count"], 0)
+        self.assertTrue(slice_info["dyld_fixups"]["export_decode_complete"])
 
     def test_reads_export_trie_range(self):
-        exports = struct.pack("<IIII", 0x80000033, 16, 48, 4)
-        payload = _macho_with_commands([exports], b"\0" * 4)
+        trie = _export_trie("_answer", 0x1234)
+        exports = struct.pack("<IIII", 0x80000033, 16, 48, len(trie))
+        payload = _macho_with_commands([exports], trie)
         slice_info = inspect_macho(io.BytesIO(payload), len(payload))["architectures"][0]
         self.assertEqual(slice_info["dyld_fixups"]["exports_trie"], [{
             "offset_bytes": 48,
-            "size_bytes": 4,
+            "size_bytes": len(trie),
         }])
+        self.assertEqual(slice_info["dyld_fixups"]["decoded_export_count"], 1)
+        self.assertEqual(slice_info["dyld_fixups"]["export_tables"][0]["sample_names"], ["_answer"])
+        self.assertTrue(slice_info["dyld_fixups"]["export_decode_complete"])
+
+    def test_analyze_ipa_decodes_exports_from_compressed_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "exports.ipa"
+            make_ipa(path)
+            with zipfile.ZipFile(path, "r") as source:
+                members = {name: source.read(name) for name in source.namelist()}
+            trie = _export_trie("_from_ipa", 0x80)
+            command = struct.pack("<IIII", 0x80000033, 16, 48, len(trie))
+            members["Payload/Demo.app/Demo"] = _macho_with_commands([command], trie)
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as target:
+                for name, payload in members.items():
+                    target.writestr(name, payload)
+            report = analyze_ipa(path)
+
+        fixups = report["components"]["bundle_details"][0]["binary"]["architectures"][0]["dyld_fixups"]
+        self.assertEqual(fixups["decoded_export_count"], 1)
+        self.assertEqual(fixups["export_tables"][0]["sample_names"], ["_from_ipa"])
+
+    def test_decodes_exports_from_each_universal_slice_offset(self):
+        trie = _export_trie("_fat_export", 0x40)
+        command = struct.pack("<IIII", 0x80000033, 16, 48, len(trie))
+        thin_arm64 = _macho_with_commands([command], trie)
+        thin_x86 = bytearray(thin_arm64)
+        struct.pack_into("<I", thin_x86, 4, 0x01000007)
+        table_size = 8 + 2 * 20
+        first_offset = table_size
+        second_offset = first_offset + len(thin_arm64)
+        fat = struct.pack(">II", 0xCAFEBABE, 2)
+        fat += struct.pack(">IIIII", 0x0100000C, 0, first_offset, len(thin_arm64), 0)
+        fat += struct.pack(">IIIII", 0x01000007, 3, second_offset, len(thin_x86), 0)
+        fat += thin_arm64 + thin_x86
+
+        slices = inspect_macho(io.BytesIO(fat), len(fat))["architectures"]
+
+        self.assertEqual([item["architecture"] for item in slices], ["arm64", "x86_64"])
+        self.assertEqual([item["dyld_fixups"]["decoded_export_count"] for item in slices], [1, 1])
+        self.assertEqual(
+            [item["dyld_fixups"]["export_tables"][0]["sample_names"] for item in slices],
+            [["_fat_export"], ["_fat_export"]],
+        )
+
+    def test_malformed_export_trie_is_reported_without_aborting_inspection(self):
+        malformed = b"\x05\x00"
+        command = struct.pack("<IIII", 0x80000033, 16, 48, len(malformed))
+        payload = _macho_with_commands([command], malformed)
+
+        slice_info = inspect_macho(io.BytesIO(payload), len(payload))["architectures"][0]
+
+        self.assertFalse(slice_info["dyld_fixups"]["export_decode_complete"])
+        self.assertIn("extends beyond", slice_info["dyld_fixups"]["export_tables"][0]["error"])
 
     def test_rejects_chained_fixup_data_outside_file(self):
         command = struct.pack("<IIII", 0x80000034, 16, 1000, 4)

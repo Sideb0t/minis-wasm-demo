@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from dependency_graph import resolve_dependency_graph
+from dyld_exports import ExportTrieError, MAX_EXPORTS, MAX_EXPORT_TRIE_BYTES, decode_exports_trie
 
 MAX_IPA_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 50_000
@@ -26,6 +27,9 @@ MAX_BUNDLES = 128
 MAX_DYNAMIC_LIBRARIES = 128
 MAX_BINARY_PREFIX_BYTES = 4 * 1024 * 1024
 MAX_MACHO_COMMANDS = 8_192
+MAX_EXPORT_BYTES_PER_MACHO = 16 * 1024 * 1024
+MAX_EXPORT_TABLES_PER_MACHO = 32
+MAX_EXPORT_SAMPLE_NAMES = 64
 
 LC_SEGMENT_64 = 0x19
 LC_DYLD_INFO_COMMANDS = {0x22, 0x80000022}
@@ -335,6 +339,66 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
     }
 
 
+def _decode_export_summaries(
+    stream: BinaryIO,
+    slice_info: dict[str, Any],
+    slice_offset: int,
+    budget: dict[str, int],
+) -> None:
+    """Decode bounded export-trie tables and attach only compact summaries."""
+    starting_export_count = budget["exports"]
+    fixups = slice_info.get("dyld_fixups") or {}
+    ranges: dict[tuple[int, int], list[str]] = {}
+    for record in fixups.get("exports_trie", []):
+        key = (record.get("offset_bytes", 0), record.get("size_bytes", 0))
+        if key[1]:
+            ranges.setdefault(key, []).append("LC_DYLD_EXPORTS_TRIE")
+    for record in fixups.get("classic_dyld_info", []):
+        exported = record.get("export", {})
+        key = (exported.get("offset_bytes", 0), exported.get("size_bytes", 0))
+        if key[1]:
+            ranges.setdefault(key, []).append("LC_DYLD_INFO.export")
+
+    tables: list[dict[str, Any]] = []
+    for (offset, size), sources in sorted(ranges.items()):
+        if len(tables) >= MAX_EXPORT_TABLES_PER_MACHO:
+            tables.append({"error": f"Additional export tables omitted after the {MAX_EXPORT_TABLES_PER_MACHO}-table limit."})
+            break
+        table: dict[str, Any] = {
+            "sources": list(dict.fromkeys(sources)),
+            "offset_bytes": offset,
+            "size_bytes": size,
+        }
+        tables.append(table)
+        if size > MAX_EXPORT_TRIE_BYTES:
+            table["error"] = f"Export trie exceeds the {MAX_EXPORT_TRIE_BYTES}-byte per-table limit."
+            continue
+        if budget["bytes"] + size > MAX_EXPORT_BYTES_PER_MACHO:
+            table["error"] = f"Export data exceeds the {MAX_EXPORT_BYTES_PER_MACHO}-byte per-image limit."
+            continue
+        if budget["exports"] >= MAX_EXPORTS:
+            table["error"] = f"Export count exceeds the {MAX_EXPORTS}-symbol per-image limit."
+            continue
+        try:
+            stream.seek(slice_offset + offset)
+            payload = stream.read(size)
+            if not isinstance(payload, bytes) or len(payload) != size:
+                raise OSError("export trie could not be read completely from the Mach-O image")
+            budget["bytes"] += size
+            exports = decode_exports_trie(payload, max_exports=MAX_EXPORTS - budget["exports"])
+            budget["exports"] += len(exports)
+            table["export_count"] = len(exports)
+            table["sample_names"] = [item["name"] for item in exports[:MAX_EXPORT_SAMPLE_NAMES]]
+            table["sample_truncated"] = len(exports) > MAX_EXPORT_SAMPLE_NAMES
+        except (ExportTrieError, OSError, ValueError, AttributeError) as exc:
+            table["error"] = str(exc)
+
+    fixups["export_tables"] = tables
+    fixups["decoded_export_count"] = budget["exports"] - starting_export_count
+    fixups["export_decode_complete"] = all("error" not in item for item in tables)
+    slice_info["dyld_fixups"] = fixups
+
+
 def inspect_macho(stream: BinaryIO, file_size: int) -> dict[str, Any]:
     """Inspect thin or universal Mach-O headers from an already-open archive member."""
     prefix = stream.read(min(file_size, MAX_BINARY_PREFIX_BYTES))
@@ -349,6 +413,7 @@ def inspect_macho(stream: BinaryIO, file_size: int) -> dict[str, Any]:
     }
     if prefix[:4] not in fat_formats:
         thin = _parse_thin_macho(prefix, file_size)
+        _decode_export_summaries(stream, thin, 0, {"bytes": 0, "exports": 0})
         return {"format": "Mach-O", "architectures": [thin], "universal": False}
 
     endian, fat_64 = fat_formats[prefix[:4]]
@@ -363,6 +428,7 @@ def inspect_macho(stream: BinaryIO, file_size: int) -> dict[str, Any]:
         raise AnalysisError("Universal Mach-O architecture table is truncated.")
 
     slices: list[dict[str, Any]] = []
+    export_budget = {"bytes": 0, "exports": 0}
     for index in range(slice_count):
         offset = 8 + index * record_size
         if fat_64:
@@ -381,6 +447,7 @@ def inspect_macho(stream: BinaryIO, file_size: int) -> dict[str, Any]:
         # The architecture table is authoritative if an unusual subtype name is encountered.
         if slice_header.get("architecture", "").startswith("CPU type"):
             slice_header["architecture"] = _cpu_name(cpu_type, cpu_subtype)
+        _decode_export_summaries(stream, slice_header, slice_offset, export_budget)
         slices.append(slice_header)
 
     return {"format": "Universal Mach-O", "architectures": slices, "universal": True}

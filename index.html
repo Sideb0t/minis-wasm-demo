@@ -232,21 +232,28 @@
           const entrySummary = !entry ? "No LC_MAIN command detected" :
             `file +0x${Number(entry.file_offset_bytes).toString(16)} → ${entry.vm_address || "unmapped"} (${entry.segment || "no segment"}; ${entry.executable ? "executable" : "not executable"})`;
           const fixups = layout.dyld_fixups || {};
+          const exportTables = fixups.export_tables || [];
+          const exportNames = exportTables.flatMap(table => table.sample_names || []);
+          const exportErrors = exportTables.filter(table => table.error).length;
+          const exportSample = exportNames.slice(0, 12).join(", ");
+          const exportSummary = `${fixups.decoded_export_count || 0} export(s) decoded${exportSample ? `; sample ${exportSample}` : ""}${exportErrors ? `; ${exportErrors} table error(s)` : ""}`;
           let fixupSummary = "No supported dyld fixup command detected";
           if (fixups.model === "chained") {
-            fixupSummary = `Chained fixups declared (${(fixups.chained || []).map(item => formatBytes(item.size_bytes)).join(", ") || "size unknown"}; payload not decoded)`;
+            fixupSummary = `Chained fixups declared (${(fixups.chained || []).map(item => formatBytes(item.size_bytes)).join(", ") || "size unknown"}; fixup records not decoded by inspection)`;
           } else if (fixups.model === "classic-opcodes") {
             const tables = (fixups.classic_dyld_info || []).flatMap(record => Object.entries(record)
               .filter(([, range]) => range.size_bytes)
               .map(([name, range]) => `${name} ${formatBytes(range.size_bytes)}`));
-            fixupSummary = `Classic dyld info declared (${tables.join(", ") || "empty tables"}; payload not decoded)`;
+            fixupSummary = `Classic dyld info declared (${tables.join(", ") || "empty tables"}; rebase/bind payload not decoded)`;
           }
           addDetails(ipaReport, [
             ["Segments", segmentSummary || "No LC_SEGMENT_64 commands detected"],
             ["LC_MAIN entry point", entrySummary],
             ["dyld fixup metadata", fixupSummary],
-            ["Export trie metadata", (fixups.exports_trie || []).map(item => `${formatBytes(item.size_bytes)} at file +0x${Number(item.offset_bytes).toString(16)}`).join(", ") || "No LC_DYLD_EXPORTS_TRIE command detected"]
+            ["Export trie metadata", (fixups.exports_trie || []).map(item => `${formatBytes(item.size_bytes)} at file +0x${Number(item.offset_bytes).toString(16)}`).join(", ") || "No LC_DYLD_EXPORTS_TRIE command detected"],
+            ["Decoded exports (metadata only)", exportSummary]
           ]);
+          if (fixups.export_decode_complete === false) addText(ipaReport, "p", "One or more export tables could not be decoded within the parser's limits.", "note");
         }
       }
       if (binary.error) addText(ipaReport, "p", `Binary note: ${binary.error}`, "note");
