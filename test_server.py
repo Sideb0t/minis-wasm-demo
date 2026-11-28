@@ -3,6 +3,7 @@
 import json
 import os
 import plistlib
+import socket
 import struct
 import tempfile
 import threading
@@ -202,6 +203,20 @@ class LocalServerTests(unittest.TestCase):
         self.assertIn("launch gate remains hard-disabled", page)
         self.assertNotIn('fetch("/launch"', page)
 
+
+    def test_home_page_exposes_local_json_ipa_report_download(self):
+        with urllib.request.urlopen(self.base + "/", timeout=3) as response:
+            page = response.read().decode("utf-8")
+        self.assertIn('id="download-ipa-report" type="button" disabled', page)
+        self.assertIn('downloadReportButton.addEventListener("click"', page)
+        self.assertIn("JSON.stringify(lastIpaReport, null, 2)", page)
+        self.assertIn('type: "application/json"', page)
+        self.assertIn("URL.createObjectURL(reportBlob)", page)
+        self.assertIn("ipaInput.files?.[0] !== file", page)
+        self.assertIn('link.download = "ipa-inspection-report.json"', page)
+        self.assertIn("The IPA itself is not included.", page)
+        self.assertNotIn('fetch("/export"', page)
+
     def test_upload_returns_inspection_report_even_when_execution_is_disabled(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "smoke.ipa"
@@ -251,6 +266,30 @@ class LocalServerTests(unittest.TestCase):
         self.assertIn("namespaces unavailable", json.load(context.exception)["error"])
         mock_temp.assert_not_called()
         mock_worker.assert_not_called()
+
+
+    def test_disabled_launch_replies_without_waiting_for_declared_upload_body(self):
+        request = (
+            b"POST /launch HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{self.httpd.server_port}\r\n".encode()
+            + f"Origin: {self.base}\r\n".encode()
+            + b"Content-Type: application/octet-stream\r\n"
+            + b"Content-Length: 1048576\r\n"
+            + b"Connection: close\r\n\r\n"
+        )
+        with socket.create_connection(self.httpd.server_address, timeout=3) as connection:
+            connection.settimeout(3)
+            connection.sendall(request)
+            chunks = []
+            while True:
+                block = connection.recv(4096)
+                if not block:
+                    break
+                chunks.append(block)
+        response = b"".join(chunks)
+        status_line = response.split(b"\r\n", 1)[0]
+        self.assertIn(b" 501 ", status_line)
+        self.assertIn(b"physical Minis", response)
 
     def test_launch_is_disabled_until_physical_minis_preflight_even_with_opt_in(self):
         request = urllib.request.Request(

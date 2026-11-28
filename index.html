@@ -42,6 +42,7 @@
     <p>Select an <code>.ipa</code> file to inspect its app metadata and Mach-O executable headers. The file is sent only to this local server, inspected without extracting or running its contents, then the temporary upload is deleted.</p>
     <input id="ipa-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose an iOS IPA file">
     <button id="inspect-ipa" type="button">Inspect IPA</button>
+    <button id="download-ipa-report" type="button" disabled>Download report (.json)</button>
     <output id="ipa-status" aria-live="polite">No file selected.</output>
     <p class="note">Maximum upload: 512 MiB. This inspector does not execute the IPA.</p>
     <div id="ipa-report" class="report" aria-live="polite"></div>
@@ -78,6 +79,7 @@
     const ipaInput = document.querySelector("#ipa-file");
     const ipaStatus = document.querySelector("#ipa-status");
     const ipaReport = document.querySelector("#ipa-report");
+    const downloadReportButton = document.querySelector("#download-ipa-report");
     const inspectButton = document.querySelector("#inspect-ipa");
     const saveButton = document.querySelector("#save-result");
     const wasmStatus = document.querySelector("#wasm-status");
@@ -86,6 +88,7 @@
     const preflightReport = document.querySelector("#preflight-report");
     const updateButton = document.querySelector("#update-project");
     const updateStatus = document.querySelector("#update-status");
+    let lastIpaReport = null;
     const manualRestartCommand = "cd /root/minis-wasm-demo && env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S server.py";
     let wasmResult = null;
 
@@ -138,6 +141,8 @@
 
     ipaInput.addEventListener("change", () => {
       ipaReport.replaceChildren();
+      lastIpaReport = null;
+      downloadReportButton.disabled = true;
       const file = ipaInput.files && ipaInput.files[0];
       ipaStatus.textContent = file ? `${file.name} · ${formatBytes(file.size)} selected.` : "No file selected.";
     });
@@ -145,6 +150,8 @@
     inspectButton.addEventListener("click", async () => {
       const file = ipaInput.files && ipaInput.files[0];
       ipaReport.replaceChildren();
+      lastIpaReport = null;
+      downloadReportButton.disabled = true;
       if (!file) {
         ipaStatus.textContent = "Choose an IPA file first.";
         return;
@@ -166,13 +173,33 @@
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (ipaInput.files?.[0] !== file) return;
         renderReport(data);
+        lastIpaReport = data;
+        downloadReportButton.disabled = false;
         ipaStatus.textContent = "Inspection complete. The IPA was not executed.";
       } catch (error) {
         ipaStatus.textContent = `Inspection failed: ${error.message}`;
       } finally {
         inspectButton.disabled = false;
       }
+    });
+
+    downloadReportButton.addEventListener("click", () => {
+      if (lastIpaReport === null) return;
+      const reportBlob = new Blob([JSON.stringify(lastIpaReport, null, 2)], {
+        type: "application/json"
+      });
+      const reportUrl = URL.createObjectURL(reportBlob);
+      const link = document.createElement("a");
+      link.href = reportUrl;
+      link.download = "ipa-inspection-report.json";
+      link.hidden = true;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(reportUrl), 1000);
+      ipaStatus.textContent = "JSON report download started. The IPA itself is not included.";
     });
 
     function formatBytes(value) {
