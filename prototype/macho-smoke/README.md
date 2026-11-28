@@ -1,14 +1,14 @@
-# Tiny ARM64 Mach-O smoke loader
+# Tiny ARM64 Mach-O two-segment smoke loader
 
-This directory is an isolated, original-code prototype. It demonstrates a very narrow path from a Mach-O file to an entry point; it is **not** an iOS runtime and does not load Henge, LiveContainer, Henge's test app, or arbitrary IPA files.
+This directory is an isolated, original-code prototype. It demonstrates a narrow path from a Mach-O file to an entry point; it is **not** an iOS runtime and does not load Henge, LiveContainer, Henge's test app, or arbitrary IPA files.
 
 ## What it does
 
-`make_fixture.py` creates one 136-byte, synthetic, little-endian ARM64 `MH_EXECUTE` Mach-O. It has one `__TEXT` segment, one `LC_MAIN` entry point, no imports, no signatures, no dyld metadata and no external libraries. Its entire program is two ARM64 instructions: `movz w0, #42; ret x30`.
+`make_fixture.py` creates one synthetic, little-endian ARM64 `MH_EXECUTE` Mach-O with two page-aligned segments: `__TEXT` and `__DATA`. The file-backed text segment is 16 KiB and includes one `LC_MAIN` entry point. The data segment has 16 initialized bytes and a larger virtual size, so its remaining bytes are zero-fill. The only instructions are `movz w0, #42; ret x30`.
 
-`macho_loader.c` is a deliberately strict Linux C loader. It checks the exact fixture layout and exact instruction bytes. On Linux/AArch64 only, it maps that one segment, copies the fixture, changes the mapping from RW to RX, clears the instruction cache, calls `LC_MAIN` as a C function, and expects return value `42`. It refuses to execute any code that differs from the generated test function. On another CPU architecture it validates the Mach-O and prints `NATIVE_EXEC_SKIPPED`; it does not try to execute ARM64 instructions.
+`macho_loader.c` validates the exact header, the two segment commands, their file/virtual ranges and protections, the entry offset, and the known code/data bytes. On Linux/AArch64 only, it reserves a non-executable address range, maps each segment at its relative virtual address, copies file-backed contents, keeps the `__DATA` zero-fill tail cleared, applies final per-segment protections (`__TEXT` RX and `__DATA` RW), and calls the entry. The fixture code is still whitelisted byte-for-byte; this loader will not execute arbitrary Mach-O code. On other CPUs it validates the fixture and reports `NATIVE_EXEC_SKIPPED`.
 
-`step_test.py` is an explicit two-opcode interpreter for this fixture. It can verify the entry point and model the result on x86_64, but its `MODEL_EXEC_OK` line is **not native ARM64 execution** and does not prove Linux's ARM64 ABI or memory-protection path.
+`step_test.py` checks the same narrow image layout and interprets only `MOVZ W0,#imm16` and `RET X30`. Its `MODEL_EXEC_OK` output is a software-model result, **not** native ARM64 execution and not proof of Linux mapping behavior.
 
 ## Run the checks
 
@@ -18,23 +18,22 @@ Requires Python 3 and a C compiler such as `gcc` or `clang`:
 ./test.sh
 ```
 
-On a physical AArch64 Linux host with executable anonymous mappings permitted, the loader should print `ARM64_ENTRY_EXEC_OK result=42` from the ARM64 CPU. On x86_64, the ordinary host build reports `NATIVE_EXEC_SKIPPED`. If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, the script also statically cross-compiles the loader and runs its AArch64 Linux process under **QEMU user-mode**; the QEMU process maps the Mach-O segment and calls the ARM64 entry, and should print the same `ARM64_ENTRY_EXEC_OK result=42` marker. QEMU user-mode is CPU/process emulation, not a physical ARM64 test, not full-system iOS emulation, and not the Minis device. The script also alters the test instructions and checks that both loaders reject them before execution.
+The test checks the host parser and the software interpreter, then mutates the code, overlaps the segments, and points `LC_MAIN` into `__DATA` to ensure these inputs are refused. If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, it also statically cross-compiles the loader and runs the valid fixture under **QEMU user-mode**. The expected QEMU marker is `ARM64_ENTRY_EXEC_OK result=42 segments=2 data=OK zerofill=OK`; the malformed variants must be rejected before execution. QEMU user-mode emulates an AArch64 Linux process; it is not a physical ARM64 test, not full-system iOS emulation, and not the Minis device.
 
-The sandbox is x86_64. It has no physical AArch64 CPU, and this test does not run on the owner's Minis or iPhone. A QEMU success proves only that the tightly constrained loader path works inside an emulated AArch64 Linux process. No command here contacts or changes the Open Minis/iPhone.
+On a physical AArch64 Linux host with executable anonymous mappings permitted and a page size compatible with the fixture, the native loader can test its segment mapping/protection path. The sandbox is x86_64, so its native build reports `NATIVE_EXEC_SKIPPED`; a QEMU result is useful verification but does not replace a physical Minis test.
 
 ## Scope and safety
 
-The loader accepts only this exact generated test file. It does not implement general Mach-O parsing, dynamic linking, `LC_LOAD_DYLIB`, relocations, chained fixups, code signatures, entitlements, Objective-C/Swift runtimes, thread-local variables, syscalls, process startup, iOS frameworks, UIKit, graphics, app containers, or Apple services. A successful return-42 test is a tiny segment/entry/CPU proof, not evidence that any real iOS application can run on Linux. Do not point this prototype at an IPA or an untrusted executable.
+This is a two-segment mechanics test, not a general Mach-O loader. The fixture has no imports, dyld metadata, relocations, code signature, entitlements, Objective-C/Swift runtime, thread-local variables, syscalls, process startup, iOS frameworks, UIKit, graphics, app container, or Apple services. It does not read or execute an IPA. A successful return-42 test proves only that this exact synthetic fixture's segment mapping, basic protections, zero-fill and entry call work in the tested environment. It does not demonstrate that any real iOS `.app` can run on Linux.
 
-## What Henge's public source showed
+## Why the next layers remain substantial
 
-- Henge's main engine is an ARM64-to-ARM64 JIT for booting a **macOS guest** with its own software MMU and virtual devices; it is not an iOS-app-to-Linux compatibility layer. [Henge architecture](https://github.com/Leviidev/Henge/blob/main/docs/architecture.md)
-- Henge also has `tl/loader`, a Mach-O loader for **macOS ARM64 apps running inside Henge's iOS host**. It maps executable segments and loads frameworks, binds imports to the host's Apple libraries or shims, and uses Objective-C/Swift runtime integration. Its own header describes the iOS executable-memory/JIT-region constraint. [TL loader](https://github.com/Leviidev/Henge/blob/main/tl/loader/tl_loader.c) · [TL interface](https://github.com/Leviidev/Henge/blob/main/tl/loader/tl_loader.h)
-- Henge's TL build/test path uses Apple's `xcrun`, macOS target binaries and Apple frameworks such as Foundation; the TL tests run natively and through the loader on a Mac. It is not a Linux/Alpine build recipe. [TL Makefile](https://github.com/Leviidev/Henge/blob/main/tl/Makefile)
-- Henge is GPL-2.0-or-later. This prototype does not copy its code; it is an independent, deliberately tiny test. [Henge license](https://github.com/Leviidev/Henge/blob/main/LICENSE)
+A real app typically brings many more load commands, segments and sections, dynamic dependencies, dyld fixups, signing/encryption details, runtime initialization and calls into Darwin/iOS frameworks. The earlier IPA inspector can identify some of these requirements, but this loader does not implement them. A real iOS app would still need a compatible Darwin/iOS runtime and system frameworks; adding a second segment does not provide those.
 
-The Henge model is therefore useful as evidence of the missing layers—not as a reusable drop-in runtime for this target. The supplied LiveContainer analyzer report likewise identifies a real iOS `arm64` Mach-O with UIKit, SwiftUI and dozens of Apple libraries, far beyond this test's intentionally empty import table.
+Henge's public source illustrates the missing layers, but is not a drop-in runtime for this target:
 
-## Smallest meaningful next test
+- [Henge architecture](https://github.com/Leviidev/Henge/blob/main/docs/architecture.md) describes an ARM64-to-ARM64 JIT for a macOS guest, not an iOS-app-to-Linux compatibility layer.
+- [Henge TL loader](https://github.com/Leviidev/Henge/blob/main/tl/loader/tl_loader.c) loads macOS ARM64 apps inside an iOS host and integrates with Apple libraries/runtimes; its build path uses Apple's toolchain and frameworks, not Alpine Linux.
+- Henge is [GPL-2.0-or-later](https://github.com/Leviidev/Henge/blob/main/LICENSE). This prototype is an independent, deliberately tiny test and does not copy its code.
 
-The sandbox's QEMU user-mode result is still not a test on the physical Minis. To verify the actual device's kernel, page size and executable-memory policy, this directory would need to be copied there and `./test.sh` run with a C compiler. Even an ARM64 success would prove only a freestanding function call through a minimal Mach-O segment loader. A target app such as Henge or LiveContainer would require an iOS/Darwin runtime and system frameworks that this prototype does not supply.
+The supplied LiveContainer analyzer report likewise identifies an iOS `arm64` Mach-O with UIKit, SwiftUI and many Apple libraries, far beyond this fixture's intentionally empty dependency set.

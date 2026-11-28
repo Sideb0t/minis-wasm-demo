@@ -1,62 +1,78 @@
 #!/usr/bin/env python3
-"""Interpret only MOVZ W0,#imm16 and RET X30 in the local test fixture."""
+"""Interpret the exact generated two-segment fixture; not a native CPU test."""
 from __future__ import annotations
 
 import argparse
 import struct
 from pathlib import Path
 
-MH_MAGIC_64 = 0xFEEDFACF
-CPU_TYPE_ARM64 = 0x0100000C
-LC_SEGMENT_64 = 0x19
-LC_MAIN = 0x80000028
-EXPECTED_SIZE = 136
-EXPECTED_ENTRY = 128
+from make_fixture import (
+    CPU_TYPE_ARM64,
+    DATA_FILEOFF,
+    DATA_MARKER,
+    DATA_VMADDR,
+    ENTRY_OFFSET,
+    FIXTURE_BYTES,
+    LC_MAIN,
+    LC_SEGMENT_64,
+    MH_EXECUTE,
+    MH_MAGIC_64,
+    PAGE_BYTES,
+    TEXT_VMADDR,
+)
+
+CODE = struct.pack("<II", 0x52800540, 0xD65F03C0)
 
 
 def read_fixture(path: Path) -> tuple[bytes, int]:
     image = path.read_bytes()
-    if len(image) != EXPECTED_SIZE:
-        raise ValueError("expected the exact 136-byte synthetic smoke image")
+    if len(image) != FIXTURE_BYTES:
+        raise ValueError("expected the exact generated two-segment smoke image")
     if struct.unpack_from("<I", image, 0)[0] != MH_MAGIC_64:
         raise ValueError("not a little-endian Mach-O 64-bit image")
     if struct.unpack_from("<I", image, 4)[0] != CPU_TYPE_ARM64:
         raise ValueError("not an ARM64 Mach-O image")
     file_type, command_count, command_bytes = struct.unpack_from("<III", image, 12)
-    if file_type != 2 or command_count != 2 or command_bytes != 96:
+    if file_type != MH_EXECUTE or command_count != 3 or command_bytes != 168:
         raise ValueError("unsupported Mach-O header or load-command table")
 
     at = 32
     end = at + command_bytes
-    segment_seen = False
+    segments: list[tuple[bytes, tuple[int, ...]]] = []
     entry = None
     while at < end:
         command, size = struct.unpack_from("<II", image, at)
-        if size < 8 or at + size > end:
+        if size < 8 or size % 8 or at + size > end:
             raise ValueError("invalid load command")
         if command == LC_SEGMENT_64:
-            if segment_seen or size != 72 or image[at + 8:at + 24].rstrip(b"\0") != b"__TEXT":
+            if size != 72 or len(segments) >= 2:
                 raise ValueError("unsupported segment table")
-            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", image, at + 24)
-            maxprot, initprot, nsects, flags = struct.unpack_from("<iiII", image, at + 56)
-            if (vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, flags) != (
-                0x100000000, 0x4000, 0, len(image), 7, 5, 0, 0
-            ):
-                raise ValueError("unexpected test segment layout")
-            segment_seen = True
+            name = image[at + 8:at + 24]
+            values = struct.unpack_from("<QQQQiiII", image, at + 24)
+            segments.append((name, values))
         elif command == LC_MAIN:
-            if entry is not None or size != 24:
+            if size != 24 or entry is not None:
                 raise ValueError("unsupported entry-point command")
             entry, stack_size = struct.unpack_from("<QQ", image, at + 8)
             if stack_size != 0:
-                raise ValueError("unexpected stack size")
+                raise ValueError("unexpected requested stack size")
         else:
             raise ValueError(f"unsupported load command 0x{command:x}")
         at += size
-    if at != end or not segment_seen or entry != EXPECTED_ENTRY:
-        raise ValueError("expected one __TEXT segment and LC_MAIN at offset 128")
-    if image[entry:entry + 8] != struct.pack("<II", 0x52800540, 0xD65F03C0):
+
+    expected = [
+        (b"__TEXT".ljust(16, b"\0"), (TEXT_VMADDR, PAGE_BYTES, 0, PAGE_BYTES, 7, 5, 0, 0)),
+        (b"__DATA".ljust(16, b"\0"), (DATA_VMADDR, PAGE_BYTES, DATA_FILEOFF,
+                                       len(DATA_MARKER), 3, 3, 0, 0)),
+    ]
+    if at != end or segments != expected or entry != ENTRY_OFFSET:
+        raise ValueError("expected exact __TEXT, __DATA, and LC_MAIN layout")
+    if image[entry:entry + len(CODE)] != CODE:
         raise ValueError("fixture code is not exactly MOVZ W0,#42 followed by RET X30")
+    if image[DATA_FILEOFF:] != DATA_MARKER:
+        raise ValueError("unexpected __DATA contents")
+    if PAGE_BYTES <= len(DATA_MARKER):
+        raise ValueError("fixture must include a zero-fill tail in __DATA")
     return image, entry
 
 
@@ -65,8 +81,8 @@ def interpret(image: bytes, entry: int) -> tuple[int, int]:
     pc = entry
     steps = 0
     for _ in range(8):
-        if pc + 4 > len(image):
-            raise ValueError("program counter left the file-backed test segment")
+        if pc + 4 > PAGE_BYTES:
+            raise ValueError("program counter left the file-backed __TEXT segment")
         (instruction,) = struct.unpack_from("<I", image, pc)
         steps += 1
         if instruction == 0xD65F03C0:  # RET X30: halt at the test harness sentinel
@@ -93,7 +109,10 @@ def main() -> None:
     result, steps = interpret(image, entry)
     if result != 42:
         raise SystemExit(f"test failed: expected 42, got {result}")
-    print(f"MODEL_EXEC_OK result={result} steps={steps} (software interpreter, not native ARM64 execution)")
+    print(
+        f"MODEL_EXEC_OK result={result} steps={steps} segments=2 "
+        "(software interpreter, not native ARM64 execution)"
+    )
 
 
 if __name__ == "__main__":
