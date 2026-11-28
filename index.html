@@ -57,6 +57,14 @@
     <div id="preflight-report" class="report" aria-live="polite"></div>
   </section>
 
+  <section aria-labelledby="update-heading">
+    <h2 id="update-heading">Project update</h2>
+    <p>Update this checkout from the fixed GitHub <code>origin/main</code> branch. The server refuses updates if the checkout is not on <code>main</code>, the approved remote differs, local changes are present, or Git cannot fast-forward safely. It never resets or discards files, accepts no URL/branch/command from this page, and does not enable or call <code>/launch</code>.</p>
+    <button id="update-project" type="button">Update from GitHub</button>
+    <output id="update-status" aria-live="polite">No update has been run.</output>
+    <p class="note">When the running server can safely re-exec itself, it restarts after replying and this page reloads. Otherwise the result will show the exact restart command still needed.</p>
+  </section>
+
   <section aria-labelledby="wasm-heading">
     <h2 id="wasm-heading">WASM smoke test</h2>
     <p>This separate test fetches a tiny local WebAssembly module and asks it to add <code>19 + 23</code>.</p>
@@ -76,7 +84,57 @@
     const preflightButton = document.querySelector("#run-preflight");
     const preflightStatus = document.querySelector("#preflight-status");
     const preflightReport = document.querySelector("#preflight-report");
+    const updateButton = document.querySelector("#update-project");
+    const updateStatus = document.querySelector("#update-status");
+    const manualRestartCommand = "cd /root/minis-wasm-demo && env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S server.py";
     let wasmResult = null;
+
+    async function waitForUpdatedServer(previousInstance) {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        try {
+          const response = await fetch("/health", { cache: "no-store" });
+          if (!response.ok) continue;
+          const health = await response.json();
+          if (health.server_instance && health.server_instance !== previousInstance) return { restarted: true };
+          if (health.server_restart_error) return { restarted: false, error: health.server_restart_error };
+        } catch (_) {
+          // The server may be between exec and bind; keep checking until timeout.
+        }
+      }
+      return { restarted: false };
+    }
+
+    updateButton.addEventListener("click", async () => {
+      updateButton.disabled = true;
+      updateStatus.textContent = "Checking the fixed origin/main checkout…";
+      let restartScheduled = false;
+      let reloadScheduled = false;
+      try {
+        const response = await fetch("/update", { method: "POST", cache: "no-store" });
+        const data = await response.json();
+        restartScheduled = data.restart_scheduled === true;
+        if (!response.ok || !data.ok) throw new Error(data.message || data.error || `HTTP ${response.status}`);
+        updateStatus.textContent = data.message;
+        if (restartScheduled) {
+          const restart = await waitForUpdatedServer(data.server_instance);
+          if (restart.restarted) {
+            updateStatus.textContent = "Updated and restarted successfully. Reloading the page…";
+            reloadScheduled = true;
+            setTimeout(() => window.location.reload(), 250);
+          } else {
+            const detail = restart.error ? `Automatic restart failed (${restart.error}). ` : "Automatic restart was not confirmed. ";
+            updateStatus.textContent = `${data.message} ${detail}Stop the server with Ctrl+C, then run: ${manualRestartCommand}`;
+            restartScheduled = false;
+          }
+        }
+      } catch (error) {
+        updateStatus.textContent = `Update failed safely: ${error.message}`;
+      } finally {
+        if (!reloadScheduled) updateButton.disabled = false;
+      }
+    });
 
     ipaInput.addEventListener("change", () => {
       ipaReport.replaceChildren();
