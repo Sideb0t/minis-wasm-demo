@@ -42,6 +42,8 @@ python3 -m unittest -v
 cd prototype/macho-smoke && ./test.sh
 ```
 
+У QEMU smoke-suite є окремий **fixture-only** ARM64 runner для однієї згенерованої пари `MH_EXECUTE` + `MH_DYLIB`: він перевіряє ordinal `1`, bind символу `answer`, експортує лише фіксований тестовий код і перевіряє міжобразний виклик, який повертає `42`. Runner відхиляє змінені fixtures і не приймає IPA чи довільні Mach-O; звичайний `app_macho_exec` і далі відхиляє всі dylib-залежності. Це виконання Linux/AArch64 під QEMU, а не справжній iOS `.app`, не повний dyld і не доказ sandbox-ізоляції.
+
 Синтетичний `.app` можна створити командою:
 
 ```sh

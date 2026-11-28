@@ -70,6 +70,10 @@ if command -v "$AARCH64_CC" >/dev/null 2>&1 && command -v "$QEMU_AARCH64" >/dev/
   echo "AARCH64_QEMU_USER_START (Linux/AArch64 process emulated on this host)"
   "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$BUILD/two-segment.macho"
   "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$BUILD/linked-symbol.macho"
+  "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 \
+    "$HERE/synthetic_pair_runner.c" -o "$BUILD/synthetic_pair_runner.aarch64"
+  python3 "$HERE/run_synthetic_pair_qemu.py" \
+    "$BUILD/synthetic_pair_runner.aarch64" "$QEMU_AARCH64"
   python3 "$HERE/make_minimal_app.py" "$BUILD/minimal-app.ipa"
   python3 - "$BUILD/minimal-app.ipa" "$BUILD/minimal-app.macho" <<'PY'
 import sys

@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import io
 import struct
+import sys
 import unittest
 import zipfile
+from pathlib import Path
 
 from dyld_loader_model import SyntheticDyldLoadError, load_synthetic_images
+
+SYNTHETIC_FIXTURE_DIR = Path(__file__).resolve().parent / "prototype" / "macho-smoke"
+sys.path.insert(0, str(SYNTHETIC_FIXTURE_DIR))
+from make_synthetic_dylib_pair import (  # noqa: E402
+    DYLIB_BASE as PAIR_DYLIB_BASE,
+    INSTALL_NAME as PAIR_INSTALL_NAME,
+    MAIN_BASE as PAIR_MAIN_BASE,
+    make_pair,
+)
 
 MAGIC_64 = 0xFEEDFACF
 CPU_ARM64 = 0x0100000C
@@ -164,6 +175,19 @@ class SyntheticDylibLoaderTests(unittest.TestCase):
         self.assertEqual(dylib.symbol_table.exports[0]["name"], "answer")
         self.assertEqual(len(main.applied_fixups), 1)
         self.assertEqual(main.segment("__DATA").data[:8], (DYLIB_BASE + 0x200).to_bytes(8, "little"))
+
+    def test_qemu_pair_fixture_resolves_ordinal_one_to_exact_export(self):
+        main_image, dylib_image = make_pair()
+        install_name = PAIR_INSTALL_NAME.decode("ascii")
+        loaded = load_synthetic_images(
+            main_image,
+            {install_name: dylib_image},
+            {"@main": PAIR_MAIN_BASE, install_name: PAIR_DYLIB_BASE},
+        )
+        self.assertEqual(
+            loaded["@main"].segment("__DATA").data[:8],
+            (PAIR_DYLIB_BASE + 0x400).to_bytes(8, "little"),
+        )
 
     def test_rejects_missing_embedded_dependency(self):
         with self.assertRaisesRegex(SyntheticDyldLoadError, "were not supplied"):
