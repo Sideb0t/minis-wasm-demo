@@ -4,64 +4,226 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Open Minis · WASM smoke test</title>
+  <title>Open Minis · IPA inspector</title>
   <style>
     :root { font-family: system-ui, sans-serif; color-scheme: light dark; }
-    body { max-width: 38rem; margin: 0 auto; padding: 1.25rem; line-height: 1.5; }
-    main { border: 1px solid #8886; border-radius: 1rem; padding: 1.25rem; }
-    h1 { font-size: 1.45rem; margin-top: 0; }
-    button { font: inherit; min-height: 2.8rem; padding: .55rem 1rem; margin: .35rem .35rem .35rem 0; }
-    output { display: block; min-height: 1.5em; font-weight: 650; overflow-wrap: anywhere; }
+    body { max-width: 48rem; margin: 0 auto; padding: 1rem; line-height: 1.5; }
+    header { padding: .5rem .2rem; }
+    h1 { font-size: 1.55rem; margin: .3rem 0; }
+    h2 { font-size: 1.2rem; margin: 0 0 .45rem; }
+    h3 { font-size: 1rem; margin: 1rem 0 .25rem; }
+    section, .report { border: 1px solid #8886; border-radius: 1rem; padding: 1rem; margin: .85rem 0; }
+    button, input { font: inherit; }
+    button { min-height: 2.8rem; padding: .55rem 1rem; margin: .35rem .35rem .35rem 0; }
+    input[type=file] { display: block; width: 100%; margin: .75rem 0; }
+    output { display: block; min-height: 1.5em; font-weight: 650; overflow-wrap: anywhere; margin-top: .5rem; }
     code { overflow-wrap: anywhere; }
-    .note { opacity: .8; font-size: .94rem; }
+    .note { opacity: .82; font-size: .94rem; }
+    .warning { border-left: .25rem solid #d99b28; padding-left: .75rem; }
+    .good { color: #16803c; }
+    .bad { color: #c34436; }
+    .report:empty { display: none; }
+    .report dl { display: grid; grid-template-columns: minmax(8rem, 1fr) 2fr; gap: .25rem .8rem; margin: .5rem 0; }
+    .report dt { opacity: .75; }
+    .report dd { margin: 0; overflow-wrap: anywhere; }
+    .report ul { margin: .35rem 0; padding-left: 1.35rem; }
+    .pill { display: inline-block; border: 1px solid #8888; border-radius: 99px; padding: .1rem .55rem; margin: .1rem .25rem .1rem 0; }
+    @media (max-width: 34rem) { .report dl { grid-template-columns: 1fr; gap: 0; } .report dd { margin-bottom: .45rem; } }
   </style>
 </head>
 <body>
-  <main>
-    <h1>Open Minis · WASM smoke test</h1>
-    <p>This page fetches a tiny local WebAssembly module and asks it to add <code>19 + 23</code>.</p>
-    <button id="run">Run WASM test</button>
-    <button id="save" disabled>Save result in guest</button>
-    <output id="status" aria-live="polite">Ready.</output>
-    <p class="note">No external services are used. Saving writes only <code>data/result.txt</code> beside the server.</p>
-  </main>
-  <script>
-    const status = document.querySelector("#status");
-    const saveButton = document.querySelector("#save");
-    let result = null;
+  <header>
+    <h1>Open Minis · local app tools</h1>
+    <p class="note">Runs locally on this Minis guest. IPA inspection is read-only; it does not install or launch iOS apps.</p>
+  </header>
 
-    document.querySelector("#run").addEventListener("click", async () => {
-      status.textContent = "Loading local WASM…";
+  <section aria-labelledby="ipa-heading">
+    <h2 id="ipa-heading">Inspect an iOS IPA</h2>
+    <p>Select an <code>.ipa</code> file to inspect its app metadata and Mach-O executable headers. The file is sent only to this local server, inspected without extracting or running its contents, then the temporary upload is deleted.</p>
+    <input id="ipa-file" type="file" accept=".ipa,application/octet-stream" aria-label="Choose an iOS IPA file">
+    <button id="inspect-ipa" type="button">Inspect IPA</button>
+    <output id="ipa-status" aria-live="polite">No file selected.</output>
+    <p class="note">Maximum upload: 512 MiB. This is an inspector, not an iOS emulator. Even an ARM64 iOS app needs Apple's iOS/Darwin runtime and frameworks; this Alpine Linux guest does not provide them.</p>
+    <div id="ipa-report" class="report" aria-live="polite"></div>
+  </section>
+
+  <section aria-labelledby="wasm-heading">
+    <h2 id="wasm-heading">WASM smoke test</h2>
+    <p>This separate test fetches a tiny local WebAssembly module and asks it to add <code>19 + 23</code>.</p>
+    <button id="run-wasm" type="button">Run WASM test</button>
+    <button id="save-result" type="button" disabled>Save result in guest</button>
+    <output id="wasm-status" aria-live="polite">Ready.</output>
+    <p class="note">No external services are used. Saving writes only <code>data/result.txt</code> beside the server.</p>
+  </section>
+
+  <script>
+    const ipaInput = document.querySelector("#ipa-file");
+    const ipaStatus = document.querySelector("#ipa-status");
+    const ipaReport = document.querySelector("#ipa-report");
+    const inspectButton = document.querySelector("#inspect-ipa");
+    const saveButton = document.querySelector("#save-result");
+    const wasmStatus = document.querySelector("#wasm-status");
+    let wasmResult = null;
+
+    ipaInput.addEventListener("change", () => {
+      ipaReport.replaceChildren();
+      const file = ipaInput.files && ipaInput.files[0];
+      ipaStatus.textContent = file ? `${file.name} · ${formatBytes(file.size)} selected.` : "No file selected.";
+    });
+
+    inspectButton.addEventListener("click", async () => {
+      const file = ipaInput.files && ipaInput.files[0];
+      ipaReport.replaceChildren();
+      if (!file) {
+        ipaStatus.textContent = "Choose an IPA file first.";
+        return;
+      }
+      if (file.size > 512 * 1024 * 1024) {
+        ipaStatus.textContent = "This file is larger than the 512 MiB limit.";
+        return;
+      }
+      inspectButton.disabled = true;
+      ipaStatus.textContent = "Uploading to the local inspector…";
+      try {
+        const response = await fetch("/analyze", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-IPA-Filename": encodeURIComponent(file.name)
+          },
+          body: file
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        renderReport(data);
+        ipaStatus.textContent = "Inspection complete. The IPA was not executed.";
+      } catch (error) {
+        ipaStatus.textContent = `Inspection failed: ${error.message}`;
+      } finally {
+        inspectButton.disabled = false;
+      }
+    });
+
+    function formatBytes(value) {
+      if (!Number.isFinite(value)) return "unknown size";
+      const units = ["B", "KiB", "MiB", "GiB"];
+      let amount = value;
+      let unit = 0;
+      while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit++; }
+      return `${amount.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+    }
+
+    function addText(parent, tag, text, className) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      node.textContent = text == null || text === "" ? "Not reported" : String(text);
+      parent.append(node);
+      return node;
+    }
+
+    function addDetails(parent, pairs) {
+      const dl = document.createElement("dl");
+      for (const [label, value] of pairs) {
+        addText(dl, "dt", label);
+        addText(dl, "dd", value == null || value === "" ? "Not reported" : value);
+      }
+      parent.append(dl);
+    }
+
+    function addList(parent, values, emptyText) {
+      if (!values || values.length === 0) {
+        addText(parent, "p", emptyText, "note");
+        return;
+      }
+      const list = document.createElement("ul");
+      for (const value of values) addText(list, "li", value);
+      parent.append(list);
+    }
+
+    function renderReport(data) {
+      ipaReport.replaceChildren();
+      const app = data.app || {};
+      const binary = data.main_executable || {};
+      const components = data.components || {};
+      const assessment = data.execution_assessment || {};
+
+      addText(ipaReport, "h2", app.display_name || "IPA report");
+      addDetails(ipaReport, [
+        ["Bundle ID", app.bundle_identifier],
+        ["App version", app.short_version || app.bundle_version],
+        ["Minimum iOS", app.minimum_os],
+        ["IPA file", `${data.file?.name || "IPA"} (${formatBytes(data.file?.size_bytes)})`],
+        ["SHA-256", data.file?.sha256]
+      ]);
+
+      addText(ipaReport, "h3", "Main executable");
+      addDetails(ipaReport, [
+        ["Format", binary.format],
+        ["Architecture(s)", (binary.architectures || []).join(", ") || "Not detected"],
+        ["Platform(s)", (binary.platforms || []).join(", ") || "Not detected"],
+        ["Encrypted", binary.encrypted === null ? "Unknown (no encryption command)" : (binary.encrypted ? "Yes" : "No")],
+        ["Code-signature load command", binary.code_signature_load_command ? "Present" : "Not detected"]
+      ]);
+      if (binary.error) addText(ipaReport, "p", `Binary note: ${binary.error}`, "note");
+
+      addText(ipaReport, "h3", "Bundled components");
+      addDetails(ipaReport, [
+        ["Bundles inspected", components.bundle_count_inspected],
+        ["Extensions", components.extensions],
+        ["Framework bundles", components.frameworks],
+        ["Provisioning profile embedded", components.embedded_provisioning_profile ? "Yes" : "No"]
+      ]);
+      const embeddedBundles = (components.bundle_details || []).slice(1).map(bundle => {
+        const label = [bundle.display_name || bundle.bundle_path, bundle.bundle_identifier, bundle.executable_name]
+          .filter(Boolean).join(" · ");
+        return bundle.binary_error ? `${label} — ${bundle.binary_error}` : label;
+      }).filter(Boolean);
+      addText(ipaReport, "h3", "Embedded bundle names");
+      addList(ipaReport, embeddedBundles, "No embedded extension or framework bundles were detected.");
+      const libraries = components.linked_libraries || [];
+      addText(ipaReport, "h3", `Linked libraries (${components.linked_library_count || libraries.length})`);
+      addList(ipaReport, libraries, "No linked library names were detected in the inspected headers.");
+
+      const warning = document.createElement("div");
+      warning.className = "warning";
+      addText(warning, "strong", assessment.verdict || "Inspection only.");
+      addText(warning, "p", assessment.reason || "This report does not run the iOS app.");
+      ipaReport.append(warning);
+      addText(ipaReport, "p", `Next: ${assessment.next_step || "A compatible iOS runtime would be required."}`, "note");
+    }
+
+    document.querySelector("#run-wasm").addEventListener("click", async () => {
+      wasmStatus.textContent = "Loading local WASM…";
       saveButton.disabled = true;
-      result = null;
+      wasmResult = null;
       try {
         const response = await fetch("/demo.wasm", { cache: "no-store" });
         if (!response.ok) throw new Error(`WASM request failed: HTTP ${response.status}`);
         const bytes = await response.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes);
-        result = instance.exports.add(19, 23);
-        status.textContent = `WASM ran successfully: 19 + 23 = ${result}.`;
+        wasmResult = instance.exports.add(19, 23);
+        wasmStatus.textContent = `WASM ran successfully: 19 + 23 = ${wasmResult}.`;
         saveButton.disabled = false;
       } catch (error) {
-        status.textContent = `Test failed: ${error.message}`;
+        wasmStatus.textContent = `Test failed: ${error.message}`;
       }
     });
 
     saveButton.addEventListener("click", async () => {
-      if (result === null) return;
-      status.textContent = "Saving…";
+      if (wasmResult === null) return;
+      wasmStatus.textContent = "Saving…";
       saveButton.disabled = true;
       try {
         const response = await fetch("/save", {
           method: "POST",
           headers: { "Content-Type": "text/plain; charset=utf-8" },
-          body: String(result)
+          body: String(wasmResult)
         });
         const message = await response.text();
         if (!response.ok) throw new Error(message.trim() || `HTTP ${response.status}`);
-        status.textContent = message.trim();
+        wasmStatus.textContent = message.trim();
       } catch (error) {
-        status.textContent = `Save failed: ${error.message}`;
+        wasmStatus.textContent = `Save failed: ${error.message}`;
         saveButton.disabled = false;
       }
     });

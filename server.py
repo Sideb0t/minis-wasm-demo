@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Local server for the Open Minis WebAssembly smoke test."""
+"""Local Open Minis server: WASM smoke test and read-only IPA inspector."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import json
 import re
+import tempfile
+from urllib.parse import unquote
+
+from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
 
 HOST = "127.0.0.1"
 PORT = 8080
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 32
+UPLOAD_CHUNK_BYTES = 64 * 1024
 
 
 class DemoHandler(BaseHTTPRequestHandler):
@@ -17,8 +23,13 @@ class DemoHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
+
+    def _json(self, status, value):
+        payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self._reply(status, payload, "application/json; charset=utf-8")
 
     def do_GET(self):
         routes = {
@@ -26,6 +37,9 @@ class DemoHandler(BaseHTTPRequestHandler):
             "/index.html": ("index.html", "text/html; charset=utf-8"),
             "/demo.wasm": ("demo.wasm", "application/wasm"),
         }
+        if self.path == "/health":
+            self._json(200, {"ok": True, "ipa_inspection": True, "ipa_execution": False})
+            return
         route = routes.get(self.path)
         if route is None:
             self._reply(404, "Not found\n")
@@ -39,6 +53,9 @@ class DemoHandler(BaseHTTPRequestHandler):
         self._reply(200, payload, content_type)
 
     def do_POST(self):
+        if self.path == "/analyze":
+            self._analyze_upload()
+            return
         if self.path != "/save":
             self._reply(404, "Not found\n")
             return
@@ -63,10 +80,53 @@ class DemoHandler(BaseHTTPRequestHandler):
         (data_dir / "result.txt").write_bytes(value + b"\n")
         self._reply(201, "Saved to data/result.txt\n")
 
+    def _analyze_upload(self):
+        if not self.headers.get("Content-Type", "").lower().startswith("application/octet-stream"):
+            self._json(415, {"error": "Upload must use application/octet-stream."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._json(400, {"error": "A valid Content-Length is required."})
+            return
+        if length < 1:
+            self._json(400, {"error": "The uploaded file is empty."})
+            return
+        if length > MAX_IPA_BYTES:
+            self._json(413, {"error": f"IPA uploads are limited to {MAX_IPA_BYTES // (1024 * 1024)} MiB."})
+            return
+
+        supplied_name = unquote(self.headers.get("X-IPA-Filename", "upload.ipa"))
+        display_name = PurePosixPath(supplied_name.replace("\\", "/")).name or "upload.ipa"
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="open-minis-", suffix=".ipa", delete=False) as upload:
+                temporary_path = Path(upload.name)
+                remaining = length
+                while remaining:
+                    block = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                    if not block:
+                        raise AnalysisError("Upload ended before the declared file size was received.")
+                    upload.write(block)
+                    remaining -= len(block)
+            report = analyze_ipa(temporary_path, display_filename=display_name)
+            self._json(200, report)
+        except AnalysisError as exc:
+            self._json(422, {"error": str(exc)})
+        except (OSError, ValueError) as exc:
+            self._json(500, {"error": f"Could not inspect the uploaded file: {exc}"})
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def log_message(self, format_string, *args):
         print("%s - %s" % (self.address_string(), format_string % args))
 
 
 if __name__ == "__main__":
     print(f"Serving on http://{HOST}:{PORT}/ (Ctrl+C to stop)")
+    print(f"IPA inspection accepts local uploads up to {MAX_IPA_BYTES // (1024 * 1024)} MiB; app execution is not supported.")
     HTTPServer((HOST, PORT), DemoHandler).serve_forever()
