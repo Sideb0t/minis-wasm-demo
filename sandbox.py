@@ -24,6 +24,8 @@ import sys
 import tempfile
 from typing import Callable
 
+from ipa_limits import MAX_ARCHIVE_ENTRY_BYTES, MAX_WORKER_OUTPUT_BYTES
+
 ENABLE_ENV = "OPEN_MINIS_ENABLE_NATIVE_EXECUTION"
 HELPER_POLICY_MARKER = b"APP_MACHO_EXEC_SANDBOX=seccomp-deny-default-v1"
 UNSAFE_RUNTIME_ENVIRONMENT = (
@@ -32,7 +34,8 @@ UNSAFE_RUNTIME_ENVIRONMENT = (
     "TMPDIR", "TEMP", "TMP",
 )
 SUPERVISOR_MODULES = (
-    "server.py", "app_runner.py", "sandbox.py", "ipa_analyzer.py",
+    "server.py", "app_runner.py", "sandbox.py", "ipa_analyzer.py", "ipa_worker.py",
+    "ipa_worker_client.py", "ipa_limits.py",
     "dependency_graph.py", "dyld_exports.py", "dyld_runtime.py", "dyld_chained.py",
 )
 APP_SANDBOX_ROOT = "/"
@@ -313,6 +316,85 @@ def get_execution_status(helper_path: str | os.PathLike[str]) -> ExecutionStatus
     if not ready:
         return ExecutionStatus(False, reason or "The required namespace/chroot/no_new_privs/seccomp setup is unavailable.")
     return ExecutionStatus(True, "Static helper, namespaces, chroot, privilege drop, resource limits, no_new_privs, and seccomp preflight passed.", identity.pw_uid, identity.pw_gid)
+
+
+def get_ipa_worker_status() -> ExecutionStatus:
+    """Check that hostile archive parsing can run outside a root supervisor."""
+    if platform.system().lower() != "linux":
+        return ExecutionStatus(False, "IPA analysis requires Linux process limits and no_new_privs support.")
+    if os.geteuid() != 0:
+        return ExecutionStatus(
+            True,
+            "IPA parsing will run in a separate unprivileged, resource-limited worker.",
+            os.getuid(),
+            os.getgid(),
+        )
+    if not _runtime_is_sanitized():
+        return ExecutionStatus(False, "Root IPA analysis requires a clean, isolated Python runtime started with -I -S.")
+    if not _supervisor_sources_are_root_trusted():
+        return ExecutionStatus(False, "Root IPA analysis requires root-owned, non-writable worker and supervisor sources.")
+    try:
+        identity = pwd.getpwnam("nobody")
+    except KeyError:
+        return ExecutionStatus(False, "The dedicated unprivileged 'nobody' account is missing.")
+    if identity.pw_uid == 0 or identity.pw_gid == 0:
+        return ExecutionStatus(False, "The 'nobody' worker identity must have non-root UID and GID values.")
+    ready, reason = _run_sandbox_probe(identity.pw_uid, identity.pw_gid)
+    if not ready:
+        return ExecutionStatus(False, reason or "IPA worker namespaces and privilege-drop preflight are unavailable.")
+    return ExecutionStatus(
+        True,
+        "IPA worker namespace, privilege-drop, resource-limit, and no_new_privs preflight passed.",
+        identity.pw_uid,
+        identity.pw_gid,
+    )
+
+
+def _apply_ipa_worker_limits() -> None:
+    """Bound the parser independently from the native app runner's tighter limits."""
+    maximum_file_size = MAX_ARCHIVE_ENTRY_BYTES + MAX_WORKER_OUTPUT_BYTES
+    limits = (
+        (resource.RLIMIT_CORE, 0),
+        (resource.RLIMIT_CPU, 20),
+        (resource.RLIMIT_AS, 768 * 1024 * 1024),
+        (resource.RLIMIT_DATA, 768 * 1024 * 1024),
+        (resource.RLIMIT_FSIZE, maximum_file_size),
+        (resource.RLIMIT_NOFILE, 32),
+        (resource.RLIMIT_STACK, 16 * 1024 * 1024),
+    )
+    for limit, maximum in limits:
+        resource.setrlimit(limit, (maximum, maximum))
+    if hasattr(resource, "RLIMIT_NPROC"):
+        resource.setrlimit(resource.RLIMIT_NPROC, (8, 8))
+    if hasattr(resource, "RLIMIT_MEMLOCK"):
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
+
+
+def make_ipa_worker_preexec_fn(uid: int, gid: int) -> Callable[[], None]:
+    """Confine the parser child before it reads its inherited, read-only IPA fd."""
+    supervisor_pid = os.getpid()
+
+    def prepare_worker() -> None:
+        if os.getppid() != supervisor_pid:
+            raise RuntimeError("IPA worker supervisor exited before worker setup")
+        if os.geteuid() == 0:
+            if uid == 0 or gid == 0:
+                raise PermissionError("root IPA workers must use a dedicated non-root identity")
+            _unshare_and_make_mounts_private()
+            _verify_private_namespaces(supervisor_pid)
+            _apply_ipa_worker_limits()
+            _drop_to_identity(uid, gid)
+        else:
+            if (os.getuid(), os.getgid()) != (uid, gid) or uid == 0 or gid == 0:
+                raise PermissionError("IPA worker identity differs from its unprivileged supervisor")
+            _apply_ipa_worker_limits()
+        _prctl(PR_SET_NO_NEW_PRIVS, 1, "set IPA worker PR_SET_NO_NEW_PRIVS")
+        _prctl(PR_SET_PDEATHSIG, signal.SIGKILL, "set IPA worker parent-death signal")
+        if os.getppid() != supervisor_pid:
+            raise RuntimeError("IPA worker supervisor exited during worker setup")
+        os.umask(0o077)
+
+    return prepare_worker
 
 
 def make_preexec_fn(root_directory: str | os.PathLike[str], uid: int, gid: int) -> Callable[[], None]:

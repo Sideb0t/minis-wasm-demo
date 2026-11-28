@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import copy
 import tempfile
 import sys
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,7 +57,7 @@ class AppRunnerValidationTests(unittest.TestCase):
         self.assertEqual(app_name, "Mini Smoke")
 
     def test_refuses_execution_by_default_before_analyzing_ipa(self):
-        with patch.dict(os.environ, {}, clear=True), patch("app_runner.analyze_ipa") as mock_analyze:
+        with patch.dict(os.environ, {}, clear=True), patch("app_runner.analyze_ipa_in_worker") as mock_analyze:
             with self.assertRaisesRegex(AppExecutionUnavailable, "disabled by default"):
                 run_ipa(self.ipa_path, "mini-smoke.ipa")
         mock_analyze.assert_not_called()
@@ -88,11 +90,17 @@ class AppRunnerValidationTests(unittest.TestCase):
             os.write(kwargs["pass_fds"][0], b"MACHO_APP_EXECUTED return=42\n")
             return FakeProcess()
 
+        def fake_worker(_path, display_filename=None, extract_main_to=None, worker_status=None):
+            with zipfile.ZipFile(self.ipa_path, "r") as archive:
+                extract_main_to.write(archive.read("Payload/MiniSmoke.app/MiniSmoke"))
+            return copy.deepcopy(self.report)
+
         status = ExecutionStatus(True, "preflight passed", os.getuid(), os.getgid())
         with patch("app_runner.get_execution_status", return_value=status), \
              patch("app_runner.platform.machine", return_value="aarch64"), \
              patch("app_runner.make_preexec_fn", return_value=lambda: None) as mock_preexec, \
-             patch("app_runner.subprocess.Popen", side_effect=fake_popen) as mock_popen, \
+             patch("app_runner.RUNNER_POPEN", side_effect=fake_popen) as mock_popen, \
+             patch("app_runner.analyze_ipa_in_worker", side_effect=fake_worker), \
              patch("app_runner.APP_EXECUTABLE", helper):
             result = run_ipa(self.ipa_path, "mini-smoke.ipa")
 

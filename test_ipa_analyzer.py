@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from dependency_graph import MAX_GRAPH_EDGES, resolve_dependency_graph
 from ipa_analyzer import AnalysisError, analyze_ipa, inspect_macho
@@ -539,6 +540,53 @@ class IPAAnalyzerTests(unittest.TestCase):
                 archive.writestr("readme.txt", "not an app")
             with self.assertRaisesRegex(AnalysisError, "Info.plist"):
                 analyze_ipa(path)
+
+    def test_rejects_archive_path_traversal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "traversal.ipa"
+            make_ipa(path)
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("Payload/Demo.app/../../outside", b"not extracted")
+            with self.assertRaisesRegex(AnalysisError, "unsafe or over-deep archive path"):
+                analyze_ipa(path)
+
+    def test_rejects_oversized_archive_entry_before_reading_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oversized-entry.ipa"
+            make_ipa(path)
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("Payload/Demo.app/oversized.bin", b"x" * 1024)
+            with patch("ipa_analyzer.MAX_ARCHIVE_ENTRY_BYTES", 512):
+                with self.assertRaisesRegex(AnalysisError, "entry larger than"):
+                    analyze_ipa(path)
+
+    def test_rejects_total_expanded_archive_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "expanded-total.ipa"
+            make_ipa(path)
+            with patch("ipa_analyzer.MAX_ARCHIVE_EXPANDED_BYTES", 16):
+                with self.assertRaisesRegex(AnalysisError, "expands beyond"):
+                    analyze_ipa(path)
+
+    def test_rejects_zip_bomb_like_compression_ratio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "zip-bomb-like.ipa"
+            make_ipa(path)
+            with zipfile.ZipFile(path, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("Payload/Demo.app/repetitive.bin", b"A" * (16 * 1024 * 1024 + 1))
+            with patch("ipa_analyzer.MAX_COMPRESSION_RATIO", 2):
+                with self.assertRaisesRegex(AnalysisError, "compression ratio"):
+                    analyze_ipa(path)
+
+    def test_rejects_archive_member_count_over_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "many-members.ipa"
+            make_ipa(path)
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("Payload/Demo.app/resource", b"x")
+            with patch("ipa_analyzer.MAX_ARCHIVE_MEMBERS", 2):
+                with self.assertRaisesRegex(AnalysisError, "more than 2 archive entries"):
+                    analyze_ipa(path)
 
     def test_rejects_non_zip_file(self):
         with tempfile.TemporaryDirectory() as directory:

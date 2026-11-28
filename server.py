@@ -45,6 +45,7 @@ def _early_root_supervisor_gate():
         raise SystemExit("Refusing root startup: the project path must not traverse symlinks.")
     required_sources = (
         "server.py", "app_runner.py", "sandbox.py", "ipa_analyzer.py",
+        "ipa_worker.py", "ipa_worker_client.py", "ipa_limits.py",
         "dependency_graph.py", "dyld_exports.py", "dyld_runtime.py", "dyld_chained.py",
     )
     if not trusted_path(sys.executable, allow_symlink=True) or not all(
@@ -66,17 +67,20 @@ import json
 import platform
 import re
 import tempfile
+import time
 from urllib.parse import unquote, urlsplit
 
 from app_runner import APP_EXECUTABLE, AppExecutionError, AppExecutionUnavailable, run_ipa
-from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
-from sandbox import execution_enabled, get_execution_status, root_supervisor_preflight_ready
+from ipa_limits import MAX_IPA_BYTES
+from ipa_worker_client import IPAWorkerError, IPAWorkerUnavailable, analyze_ipa_in_worker
+from sandbox import execution_enabled, get_execution_status, get_ipa_worker_status, root_supervisor_preflight_ready
 
 HOST = "127.0.0.1"
 PORT = 8080
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 32
 UPLOAD_CHUNK_BYTES = 64 * 1024
+UPLOAD_TIMEOUT_SECONDS = 60
 
 
 class DemoHandler(BaseHTTPRequestHandler):
@@ -102,9 +106,11 @@ class DemoHandler(BaseHTTPRequestHandler):
         }
         if self.path == "/health":
             execution_status = get_execution_status(APP_EXECUTABLE)
+            worker_status = get_ipa_worker_status()
             self._json(200, {
                 "ok": True,
-                "ipa_inspection": True,
+                "ipa_inspection": worker_status.available,
+                "ipa_inspection_reason": worker_status.reason,
                 "ipa_execution": execution_status.available,
                 "ipa_execution_enabled": execution_enabled(),
                 "ipa_execution_reason": execution_status.reason,
@@ -180,6 +186,10 @@ class DemoHandler(BaseHTTPRequestHandler):
         if not execution_status.available:
             self._json(501, {"error": execution_status.reason})
             return
+        worker_status = get_ipa_worker_status()
+        if not worker_status.available:
+            self._json(501, {"error": worker_status.reason})
+            return
         if not self.headers.get("Content-Type", "").lower().startswith("application/octet-stream"):
             self._json(415, {"error": "Upload must use application/octet-stream."})
             return
@@ -199,21 +209,28 @@ class DemoHandler(BaseHTTPRequestHandler):
         display_name = PurePosixPath(supplied_name.replace("\\", "/")).name or "upload.ipa"
         temporary_path = None
         try:
+            upload_deadline = time.monotonic() + UPLOAD_TIMEOUT_SECONDS
             with tempfile.NamedTemporaryFile(prefix="open-minis-launch-", suffix=".ipa", delete=False) as upload:
                 temporary_path = Path(upload.name)
                 remaining = length
                 while remaining:
+                    time_left = upload_deadline - time.monotonic()
+                    if time_left <= 0:
+                        raise TimeoutError("IPA upload exceeded the 60-second time limit.")
+                    self.connection.settimeout(time_left)
                     block = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
                     if not block:
                         raise AppExecutionError("Upload ended before the declared file size was received.")
                     upload.write(block)
                     remaining -= len(block)
-            result = run_ipa(temporary_path, display_filename=display_name)
+            result = run_ipa(temporary_path, display_filename=display_name, worker_status=worker_status)
             self._json(200, result)
         except AppExecutionUnavailable as exc:
             self._json(501, {"error": str(exc)})
         except AppExecutionError as exc:
             self._json(422, {"error": str(exc)})
+        except TimeoutError as exc:
+            self._json(408, {"error": str(exc)})
         except (OSError, ValueError) as exc:
             self._json(500, {"error": f"Could not launch the uploaded IPA: {exc}"})
         finally:
@@ -224,6 +241,10 @@ class DemoHandler(BaseHTTPRequestHandler):
                     pass
 
     def _analyze_upload(self):
+        worker_status = get_ipa_worker_status()
+        if not worker_status.available:
+            self._json(503, {"error": worker_status.reason})
+            return
         if not self.headers.get("Content-Type", "").lower().startswith("application/octet-stream"):
             self._json(415, {"error": "Upload must use application/octet-stream."})
             return
@@ -243,19 +264,32 @@ class DemoHandler(BaseHTTPRequestHandler):
         display_name = PurePosixPath(supplied_name.replace("\\", "/")).name or "upload.ipa"
         temporary_path = None
         try:
+            upload_deadline = time.monotonic() + UPLOAD_TIMEOUT_SECONDS
             with tempfile.NamedTemporaryFile(prefix="open-minis-", suffix=".ipa", delete=False) as upload:
                 temporary_path = Path(upload.name)
                 remaining = length
                 while remaining:
+                    time_left = upload_deadline - time.monotonic()
+                    if time_left <= 0:
+                        raise TimeoutError("IPA upload exceeded the 60-second time limit.")
+                    self.connection.settimeout(time_left)
                     block = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
                     if not block:
-                        raise AnalysisError("Upload ended before the declared file size was received.")
+                        raise IPAWorkerError("Upload ended before the declared file size was received.")
                     upload.write(block)
                     remaining -= len(block)
-            report = analyze_ipa(temporary_path, display_filename=display_name)
+            report = analyze_ipa_in_worker(
+                temporary_path,
+                display_filename=display_name,
+                worker_status=worker_status,
+            )
             self._json(200, report)
-        except AnalysisError as exc:
+        except IPAWorkerUnavailable as exc:
+            self._json(503, {"error": str(exc)})
+        except IPAWorkerError as exc:
             self._json(422, {"error": str(exc)})
+        except TimeoutError as exc:
+            self._json(408, {"error": str(exc)})
         except (OSError, ValueError) as exc:
             self._json(500, {"error": f"Could not inspect the uploaded file: {exc}"})
         finally:

@@ -154,6 +154,60 @@ class SandboxPolicyTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 sandbox._apply_resource_limits()
 
+    def test_ipa_worker_resource_limits_are_hard_and_include_walltime_and_memory_bounds(self):
+        calls = []
+        with patch("sandbox.resource.setrlimit", side_effect=lambda limit, values: calls.append((limit, values))):
+            sandbox._apply_ipa_worker_limits()
+        limits = dict(calls)
+        self.assertTrue(all(soft == hard for soft, hard in limits.values()))
+        self.assertEqual(limits[sandbox.resource.RLIMIT_CPU], (20, 20))
+        self.assertEqual(limits[sandbox.resource.RLIMIT_AS], (768 * 1024 * 1024, 768 * 1024 * 1024))
+        self.assertEqual(limits[sandbox.resource.RLIMIT_CORE], (0, 0))
+
+    def test_root_ipa_worker_enters_namespaces_drops_identity_and_sets_kernel_guards(self):
+        events = []
+        supervisor_pid = os.getpid()
+        prepare = sandbox.make_ipa_worker_preexec_fn(65534, 65534)
+
+        def record_prctl(option, _value, operation):
+            events.append(("prctl", option, operation))
+
+        with patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox.os.getppid", return_value=supervisor_pid), \
+             patch("sandbox._unshare_and_make_mounts_private", side_effect=lambda: events.append("namespaces")), \
+             patch("sandbox._verify_private_namespaces", side_effect=lambda _pid: events.append("attested")), \
+             patch("sandbox._apply_ipa_worker_limits", side_effect=lambda: events.append("limits")), \
+             patch("sandbox._drop_to_identity", side_effect=lambda uid, gid: events.append(("identity", uid, gid))), \
+             patch("sandbox._prctl", side_effect=record_prctl), \
+             patch("sandbox.os.umask", side_effect=lambda mask: events.append(("umask", mask))):
+            prepare()
+        self.assertEqual(events, [
+            "namespaces", "attested", "limits", ("identity", 65534, 65534),
+            ("prctl", sandbox.PR_SET_NO_NEW_PRIVS, "set IPA worker PR_SET_NO_NEW_PRIVS"),
+            ("prctl", sandbox.PR_SET_PDEATHSIG, "set IPA worker parent-death signal"),
+            ("umask", 0o077),
+        ])
+
+    def test_root_ipa_worker_status_fails_closed_when_namespace_probe_fails(self):
+        with patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.os.geteuid", return_value=0), \
+             patch("sandbox._runtime_is_sanitized", return_value=True), \
+             patch("sandbox._supervisor_sources_are_root_trusted", return_value=True), \
+             patch("sandbox.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
+             patch("sandbox._run_sandbox_probe", return_value=(False, "unshare: Operation not permitted")):
+            status = sandbox.get_ipa_worker_status()
+        self.assertFalse(status.available)
+        self.assertIn("Operation not permitted", status.reason)
+
+    def test_unprivileged_ipa_worker_status_does_not_require_root_namespaces(self):
+        with patch("sandbox.platform.system", return_value="Linux"), \
+             patch("sandbox.os.geteuid", return_value=1000), \
+             patch("sandbox._run_sandbox_probe") as probe:
+            status = sandbox.get_ipa_worker_status()
+        self.assertTrue(status.available)
+        self.assertIn("separate unprivileged", status.reason)
+        probe.assert_not_called()
+
     def test_child_setup_aborts_before_chroot_when_namespaces_are_unavailable(self):
         prepare = sandbox.make_preexec_fn("/tmp/jail", 65534, 65534)
         with patch("sandbox.os.geteuid", return_value=0), \

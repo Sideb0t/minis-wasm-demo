@@ -84,10 +84,13 @@ class LocalServerTests(unittest.TestCase):
     def test_health_discloses_inspection_but_not_default_execution(self):
         with patch("server.get_execution_status", return_value=ExecutionStatus(
             False, "Native execution is disabled by default."
+        )), patch("server.get_ipa_worker_status", return_value=ExecutionStatus(
+            True, "worker ready", os.getuid(), os.getgid()
         )), patch.dict(os.environ, {}, clear=True):
             with urllib.request.urlopen(self.base + "/health", timeout=3) as response:
                 data = json.load(response)
         self.assertTrue(data["ipa_inspection"])
+        self.assertIn("worker ready", data["ipa_inspection_reason"])
         self.assertFalse(data["ipa_execution"])
         self.assertFalse(data["ipa_execution_enabled"])
         self.assertIn("disabled by default", data["ipa_execution_reason"])
@@ -124,6 +127,24 @@ class LocalServerTests(unittest.TestCase):
             urllib.request.urlopen(request, timeout=5)
         self.assertEqual(context.exception.code, 422)
         self.assertIn("IPA", json.load(context.exception)["error"])
+
+    def test_analysis_fails_closed_before_spooling_when_worker_isolation_is_unavailable(self):
+        request = urllib.request.Request(
+            self.base + "/analyze",
+            data=b"bounded but untrusted upload",
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with patch("server.get_ipa_worker_status", return_value=ExecutionStatus(
+            False, "required namespaces unavailable"
+        )), patch("server.tempfile.NamedTemporaryFile") as mock_temp, \
+             patch("server.analyze_ipa_in_worker") as mock_worker:
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(context.exception.code, 503)
+        self.assertIn("namespaces unavailable", json.load(context.exception)["error"])
+        mock_temp.assert_not_called()
+        mock_worker.assert_not_called()
 
     def test_launch_is_disabled_for_a_direct_local_request_before_reading_upload(self):
         request = urllib.request.Request(

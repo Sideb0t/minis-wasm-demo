@@ -158,7 +158,7 @@ class ChainedRebaseRuntimeTests(unittest.TestCase):
                  patch("app_runner.platform.machine", return_value="aarch64"), \
                  patch("app_runner.make_preexec_fn", return_value=lambda: None), \
                  patch("app_runner.stage_jail_files", side_effect=stage_and_inspect), \
-                 patch("app_runner.subprocess.Popen", side_effect=fake_popen), \
+                 patch("app_runner.RUNNER_POPEN", side_effect=fake_popen), \
                  patch("app_runner.APP_EXECUTABLE", helper):
                 result = run_ipa(ipa_path, "chained-rebase.ipa")
 

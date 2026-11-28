@@ -19,17 +19,24 @@ from typing import Any, BinaryIO
 
 from dependency_graph import resolve_dependency_graph
 from dyld_exports import ExportTrieError, MAX_EXPORTS, MAX_EXPORT_TRIE_BYTES, decode_exports_trie
-
-MAX_IPA_BYTES = 512 * 1024 * 1024
-MAX_ARCHIVE_MEMBERS = 50_000
-MAX_PLIST_BYTES = 8 * 1024 * 1024
-MAX_BUNDLES = 128
-MAX_DYNAMIC_LIBRARIES = 128
-MAX_BINARY_PREFIX_BYTES = 4 * 1024 * 1024
-MAX_MACHO_COMMANDS = 8_192
-MAX_EXPORT_BYTES_PER_MACHO = 16 * 1024 * 1024
-MAX_EXPORT_TABLES_PER_MACHO = 32
-MAX_EXPORT_SAMPLE_NAMES = 64
+from ipa_limits import (
+    MAX_ARCHIVE_COMPONENT_BYTES,
+    MAX_ARCHIVE_ENTRY_BYTES,
+    MAX_ARCHIVE_EXPANDED_BYTES,
+    MAX_ARCHIVE_MEMBERS,
+    MAX_ARCHIVE_PATH_BYTES,
+    MAX_ARCHIVE_PATH_PARTS,
+    MAX_BINARY_PREFIX_BYTES,
+    MAX_BUNDLES,
+    MAX_COMPRESSION_RATIO,
+    MAX_DYNAMIC_LIBRARIES,
+    MAX_EXPORT_BYTES_PER_MACHO,
+    MAX_EXPORT_SAMPLE_NAMES,
+    MAX_EXPORT_TABLES_PER_MACHO,
+    MAX_IPA_BYTES,
+    MAX_MACHO_COMMANDS,
+    MAX_PLIST_BYTES,
+)
 
 LC_SEGMENT_64 = 0x19
 LC_DYLD_INFO_COMMANDS = {0x22, 0x80000022}
@@ -482,6 +489,50 @@ def _member_map(infos: list[zipfile.ZipInfo]) -> tuple[dict[str, zipfile.ZipInfo
     return result, duplicates
 
 
+def _validate_archive(infos: list[zipfile.ZipInfo]) -> None:
+    """Reject hostile ZIP metadata before following any archive paths or data."""
+    if len(infos) > MAX_ARCHIVE_MEMBERS:
+        raise AnalysisError(f"IPA contains more than {MAX_ARCHIVE_MEMBERS} archive entries.")
+    expanded_total = 0
+    for info in infos:
+        name = info.filename
+        encoded_name = name.encode("utf-8", "surrogatepass")
+        if (
+            not name
+            or len(encoded_name) > MAX_ARCHIVE_PATH_BYTES
+            or name.startswith("/")
+            or "\\" in name
+            or "\x00" in name
+            or (len(name) >= 2 and name[1] == ":")
+        ):
+            raise AnalysisError("IPA contains an unsafe or overlong archive path.")
+        raw_parts = name.split("/")
+        if info.is_dir() and raw_parts[-1] == "":
+            raw_parts.pop()
+        if (
+            not raw_parts
+            or len(raw_parts) > MAX_ARCHIVE_PATH_PARTS
+            or any(part in ("", ".", "..") for part in raw_parts)
+            or any(len(part.encode("utf-8", "surrogatepass")) > MAX_ARCHIVE_COMPONENT_BYTES for part in raw_parts)
+        ):
+            raise AnalysisError("IPA contains an unsafe or over-deep archive path.")
+        if info.file_size < 0 or info.compress_size < 0:
+            raise AnalysisError("IPA contains an archive entry with an invalid size.")
+        if info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+            raise AnalysisError(f"IPA contains an entry larger than {MAX_ARCHIVE_ENTRY_BYTES // (1024 * 1024)} MiB.")
+        expanded_total += info.file_size
+        if expanded_total > MAX_ARCHIVE_EXPANDED_BYTES:
+            raise AnalysisError(
+                f"IPA expands beyond the {MAX_ARCHIVE_EXPANDED_BYTES // (1024 * 1024)} MiB total safety limit."
+            )
+        if info.file_size > 16 * 1024 * 1024 and (
+            info.compress_size == 0 or info.file_size > info.compress_size * MAX_COMPRESSION_RATIO
+        ):
+            raise AnalysisError(
+                f"IPA contains an entry with a compression ratio above the {MAX_COMPRESSION_RATIO}:1 safety limit."
+            )
+
+
 def _string_value(mapping: dict[str, Any], key: str) -> str | None:
     value = mapping.get(key)
     return value if isinstance(value, str) and value.strip() else None
@@ -616,6 +667,18 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_stream(source: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    original_position = source.tell()
+    try:
+        source.seek(0)
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    finally:
+        source.seek(original_position)
+    return digest.hexdigest()
+
+
 def _to_jsonable(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
@@ -626,23 +689,41 @@ def _to_jsonable(value: Any) -> Any:
     return str(value)
 
 
-def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -> dict[str, Any]:
-    """Return a JSON-safe report for an IPA without extracting or executing it."""
-    ipa_path = Path(path)
-    try:
-        file_size = ipa_path.stat().st_size
-    except OSError as exc:
-        raise AnalysisError(f"Cannot access the IPA file: {exc}") from exc
+def analyze_ipa(
+    path: str | os.PathLike[str] | BinaryIO,
+    display_filename: str | None = None,
+    extract_main_to: BinaryIO | None = None,
+) -> dict[str, Any]:
+    """Return a report; optionally stream only the selected executable to a worker-owned fd."""
+    is_stream = hasattr(path, "read") and hasattr(path, "seek")
+    ipa_path = None if is_stream else Path(path)
+    archive_source: Any = path if is_stream else ipa_path
+    if is_stream:
+        try:
+            original_position = path.tell()
+            path.seek(0, os.SEEK_END)
+            file_size = path.tell()
+            path.seek(original_position)
+            input_name = display_filename or PurePosixPath(
+                str(getattr(path, "name", "upload.ipa")).replace("\\", "/")
+            ).name
+        except (AttributeError, OSError, ValueError) as exc:
+            raise AnalysisError(f"Cannot access the IPA input stream: {exc}") from exc
+    else:
+        try:
+            file_size = ipa_path.stat().st_size
+            input_name = display_filename or ipa_path.name
+        except OSError as exc:
+            raise AnalysisError(f"Cannot access the IPA file: {exc}") from exc
     if file_size <= 0:
         raise AnalysisError("The selected file is empty.")
     if file_size > MAX_IPA_BYTES:
         raise AnalysisError(f"IPA is larger than the {MAX_IPA_BYTES // (1024 * 1024)} MiB safety limit.")
 
     try:
-        with zipfile.ZipFile(ipa_path, "r") as archive:
+        with zipfile.ZipFile(archive_source, "r") as archive:
             infos = archive.infolist()
-            if len(infos) > MAX_ARCHIVE_MEMBERS:
-                raise AnalysisError(f"IPA contains more than {MAX_ARCHIVE_MEMBERS} archive entries.")
+            _validate_archive(infos)
             members, duplicates = _member_map(infos)
             app_plists = []
             for info in infos:
@@ -745,12 +826,12 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
             framework_count = sum(
                 1 for bundle in bundles if bundle.get("bundle_path", "").endswith(".framework")
             )
-            return {
+            report = {
                 "schema_version": 1,
                 "file": {
-                    "name": display_filename or ipa_path.name,
+                    "name": input_name,
                     "size_bytes": file_size,
-                    "sha256": _sha256(ipa_path),
+                    "sha256": _sha256_stream(path) if is_stream else _sha256(ipa_path),
                 },
                 "app": app,
                 "main_executable": {
@@ -808,6 +889,27 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
                     ),
                 },
             }
+            if extract_main_to is not None:
+                executable_path = bundles[0].get("executable_path")
+                executable_info = members.get(executable_path) if isinstance(executable_path, str) else None
+                if executable_info is None or executable_path in duplicates:
+                    raise AnalysisError("The main app executable is missing or duplicated in the IPA.")
+                if executable_info.file_size <= 0 or executable_info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+                    raise AnalysisError("The main app executable is empty or exceeds the worker extraction limit.")
+                written = 0
+                with archive.open(executable_info, "r") as source:
+                    while True:
+                        block = source.read(64 * 1024)
+                        if not block:
+                            break
+                        written += len(block)
+                        if written > MAX_ARCHIVE_ENTRY_BYTES or written > executable_info.file_size:
+                            raise AnalysisError("The decompressed executable exceeds its declared safety limit.")
+                        extract_main_to.write(block)
+                if written != executable_info.file_size:
+                    raise AnalysisError("The app executable was truncated while reading the IPA.")
+                extract_main_to.flush()
+            return report
     except AnalysisError:
         raise
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError) as exc:
