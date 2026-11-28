@@ -26,6 +26,12 @@ MAX_DEPENDENCY_REPORTS = 1_000
 MAX_BINARY_PREFIX_BYTES = 4 * 1024 * 1024
 MAX_MACHO_COMMANDS = 8_192
 
+LC_SEGMENT_64 = 0x19
+LC_DYLD_INFO_COMMANDS = {0x22, 0x80000022}
+LC_DYLD_EXPORTS_TRIE = 0x80000033
+LC_DYLD_CHAINED_FIXUPS = 0x80000034
+LC_MAIN = 0x80000028
+
 PLATFORM_NAMES = {
     1: "macOS",
     2: "iOS",
@@ -111,6 +117,15 @@ def _load_command_string(command_data: bytes, endian: str, minimum_offset: int, 
     return command_data[string_offset:terminator].decode("utf-8", "replace")
 
 
+def _validate_file_range(offset: int, size: int, file_size: int, label: str) -> None:
+    if size and (offset > file_size or size > file_size - offset):
+        raise AnalysisError(f"Mach-O {label} data range is outside the executable.")
+
+
+def _protection_name(value: int) -> str:
+    return "".join(("r" if value & 1 else "-", "w" if value & 2 else "-", "x" if value & 4 else "-"))
+
+
 def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
     if len(data) < 28:
         raise AnalysisError("Mach-O header is truncated.")
@@ -152,6 +167,12 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
     dylibs: list[str] = []
     dependencies: list[dict[str, str]] = []
     rpaths: list[str] = []
+    segments: list[dict[str, Any]] = []
+    chained_fixups: list[dict[str, int]] = []
+    classic_dyld_info: list[dict[str, dict[str, int]]] = []
+    exports_tries: list[dict[str, int]] = []
+    entry_file_offset = None
+    entry_stack_size = None
     dylib_id = None
     command_offset = header_size
     command_end = header_size + command_bytes
@@ -196,6 +217,55 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
             dylib_id = _load_command_string(command_data, endian, 24, "dylib ID")
         elif command == LC_RPATH:
             rpaths.append(_load_command_string(command_data, endian, 12, "LC_RPATH"))
+        elif command == LC_SEGMENT_64:
+            if command_size < 72:
+                raise AnalysisError("Mach-O LC_SEGMENT_64 command is truncated.")
+            vmaddr, vmsize, fileoff, filesize, maxprot, initprot, section_count, _segment_flags = struct.unpack_from(
+                endian + "QQQQIIII", command_data, 24
+            )
+            if 72 + section_count * 80 > command_size:
+                raise AnalysisError("Mach-O LC_SEGMENT_64 section table is truncated.")
+            _validate_file_range(fileoff, filesize, file_size, "segment")
+            if filesize > vmsize:
+                raise AnalysisError("Mach-O segment file size exceeds its virtual size.")
+            segment_name = command_data[8:24].split(b"\0", 1)[0].decode("utf-8", "replace")
+            segments.append({
+                "name": segment_name,
+                "vmaddr": vmaddr,
+                "vmsize": vmsize,
+                "fileoff": fileoff,
+                "filesize": filesize,
+                "maxprot": maxprot,
+                "initprot": initprot,
+                "section_count": section_count,
+            })
+        elif command == LC_MAIN:
+            if command_size < 24 or entry_file_offset is not None:
+                raise AnalysisError("Mach-O contains a truncated or duplicate LC_MAIN command.")
+            entry_file_offset, entry_stack_size = struct.unpack_from(endian + "QQ", command_data, 8)
+            _validate_file_range(entry_file_offset, 1, file_size, "LC_MAIN entry point")
+        elif command == LC_DYLD_CHAINED_FIXUPS or command == LC_DYLD_EXPORTS_TRIE:
+            if command_size < 16:
+                raise AnalysisError("Mach-O link-edit data command is truncated.")
+            data_offset, data_size = struct.unpack_from(endian + "II", command_data, 8)
+            label = "chained fixups" if command == LC_DYLD_CHAINED_FIXUPS else "exports trie"
+            _validate_file_range(data_offset, data_size, file_size, label)
+            record = {"offset_bytes": data_offset, "size_bytes": data_size}
+            if command == LC_DYLD_CHAINED_FIXUPS:
+                chained_fixups.append(record)
+            else:
+                exports_tries.append(record)
+        elif command in LC_DYLD_INFO_COMMANDS:
+            if command_size < 48:
+                raise AnalysisError("Mach-O LC_DYLD_INFO command is truncated.")
+            values = struct.unpack_from(endian + "10I", command_data, 8)
+            labels = ("rebase", "bind", "weak_bind", "lazy_bind", "export")
+            records: dict[str, dict[str, int]] = {}
+            for index, label in enumerate(labels):
+                data_offset, data_size = values[index * 2:index * 2 + 2]
+                _validate_file_range(data_offset, data_size, file_size, f"dyld {label}")
+                records[label] = {"offset_bytes": data_offset, "size_bytes": data_size}
+            classic_dyld_info.append(records)
         command_offset += command_size
 
     if command_offset != command_end:
@@ -203,6 +273,44 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
         # must not overrun its declared load-command region.
         if command_offset > command_end:
             raise AnalysisError("Mach-O load commands overrun their declared region.")
+
+    serialized_segments = [
+        {
+            "name": segment["name"],
+            "vm_address": f"0x{segment['vmaddr']:x}",
+            "vm_size_bytes": segment["vmsize"],
+            "file_offset_bytes": segment["fileoff"],
+            "file_size_bytes": segment["filesize"],
+            "max_protection": _protection_name(segment["maxprot"]),
+            "initial_protection": _protection_name(segment["initprot"]),
+            "section_count": segment["section_count"],
+        }
+        for segment in segments
+    ]
+    entry_point = None
+    if entry_file_offset is not None:
+        containing_segment = next((
+            segment for segment in segments
+            if segment["fileoff"] <= entry_file_offset < segment["fileoff"] + segment["filesize"]
+        ), None)
+        is_executable = bool(containing_segment and containing_segment["initprot"] & 4)
+        entry_point = {
+            "file_offset_bytes": entry_file_offset,
+            "stack_size_bytes": entry_stack_size,
+            "segment": containing_segment["name"] if containing_segment else None,
+            "mapped": containing_segment is not None,
+            "executable": is_executable,
+            "vm_address": (
+                f"0x{containing_segment['vmaddr'] + entry_file_offset - containing_segment['fileoff']:x}"
+                if containing_segment else None
+            ),
+        }
+    dyld_fixups = {
+        "model": "chained" if chained_fixups else "classic-opcodes" if classic_dyld_info else "not-declared",
+        "chained": chained_fixups,
+        "classic_dyld_info": classic_dyld_info,
+        "exports_trie": exports_tries,
+    }
 
     return {
         "architecture": _cpu_name(cpu_type & 0xFFFFFFFF, cpu_subtype & 0xFFFFFFFF),
@@ -219,6 +327,9 @@ def _parse_thin_macho(data: bytes, file_size: int) -> dict[str, Any]:
         "dependencies": dependencies,
         "dylib_id": dylib_id,
         "rpaths": list(dict.fromkeys(rpaths)),
+        "segments": serialized_segments,
+        "entry_point": entry_point,
+        "dyld_fixups": dyld_fixups,
         "load_command_count": command_count,
         "flags": f"0x{flags:x}",
     }
@@ -671,6 +782,15 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
                         item.get("has_code_signature_command") for item in binary_slices
                     ),
                     "run_paths": main_rpaths,
+                    "load_metadata": [
+                        {
+                            "architecture": item.get("architecture"),
+                            "segments": item.get("segments", []),
+                            "entry_point": item.get("entry_point"),
+                            "dyld_fixups": item.get("dyld_fixups"),
+                        }
+                        for item in binary_slices
+                    ],
                     "size_bytes": bundles[0].get("binary_size_bytes"),
                     "error": bundles[0].get("binary_error"),
                 },

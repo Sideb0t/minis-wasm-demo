@@ -165,6 +165,36 @@
         ["Run paths", (binary.run_paths || []).join(", ") || "None detected"],
         ["Code-signature load command", binary.code_signature_load_command ? "Present" : "Not detected"]
       ]);
+      const loadMetadata = binary.load_metadata || [];
+      if (loadMetadata.length) {
+        addText(ipaReport, "h3", "Mach-O load metadata (not a load test)");
+        for (const layout of loadMetadata) {
+          addText(ipaReport, "h4", layout.architecture || "Architecture");
+          const segments = layout.segments || [];
+          const segmentSummary = segments.map(segment =>
+            `${segment.name} ${formatBytes(segment.vm_size_bytes)} ${segment.initial_protection} (file ${formatBytes(segment.file_size_bytes)})`
+          ).join(" · ");
+          const entry = layout.entry_point;
+          const entrySummary = !entry ? "No LC_MAIN command detected" :
+            `file +0x${Number(entry.file_offset_bytes).toString(16)} → ${entry.vm_address || "unmapped"} (${entry.segment || "no segment"}; ${entry.executable ? "executable" : "not executable"})`;
+          const fixups = layout.dyld_fixups || {};
+          let fixupSummary = "No supported dyld fixup command detected";
+          if (fixups.model === "chained") {
+            fixupSummary = `Chained fixups declared (${(fixups.chained || []).map(item => formatBytes(item.size_bytes)).join(", ") || "size unknown"}; payload not decoded)`;
+          } else if (fixups.model === "classic-opcodes") {
+            const tables = (fixups.classic_dyld_info || []).flatMap(record => Object.entries(record)
+              .filter(([, range]) => range.size_bytes)
+              .map(([name, range]) => `${name} ${formatBytes(range.size_bytes)}`));
+            fixupSummary = `Classic dyld info declared (${tables.join(", ") || "empty tables"}; payload not decoded)`;
+          }
+          addDetails(ipaReport, [
+            ["Segments", segmentSummary || "No LC_SEGMENT_64 commands detected"],
+            ["LC_MAIN entry point", entrySummary],
+            ["dyld fixup metadata", fixupSummary],
+            ["Export trie metadata", (fixups.exports_trie || []).map(item => `${formatBytes(item.size_bytes)} at file +0x${Number(item.offset_bytes).toString(16)}`).join(", ") || "No LC_DYLD_EXPORTS_TRIE command detected"]
+          ]);
+        }
+      }
       if (binary.error) addText(ipaReport, "p", `Binary note: ${binary.error}`, "note");
 
       addText(ipaReport, "h3", "Bundled components");

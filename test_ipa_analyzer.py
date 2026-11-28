@@ -23,6 +23,23 @@ def _rpath_command(path):
     return struct.pack("<III", 0x8000001C, size, 12) + raw + b"\0" * (size - 12 - len(raw))
 
 
+def _segment_64(name, vmaddr, vmsize, fileoff, filesize, maxprot, initprot, sections=0):
+    encoded_name = name.encode("ascii")[:16].ljust(16, b"\0")
+    return struct.pack(
+        "<II16sQQQQIIII", 0x19, 72 + sections * 80, encoded_name,
+        vmaddr, vmsize, fileoff, filesize, maxprot, initprot, sections, 0,
+    )
+
+
+def _macho_with_commands(commands, trailing=b""):
+    command_bytes = b"".join(commands)
+    header = struct.pack(
+        "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2,
+        len(commands), len(command_bytes), 0, 0,
+    )
+    return header + command_bytes + trailing
+
+
 def make_macho(encrypted=False, dependencies=None, rpaths=(), dylib_id=None, file_type=2, cpu_type=0x0100000C):
     platform = struct.pack("<IIIIII", 0x32, 24, 2, 0x00110000, 0x00120000, 0)
     crypt = struct.pack("<IIIIII", 0x2C, 24, 0, 0, 1 if encrypted else 0, 0)
@@ -124,6 +141,98 @@ class MachOInspectorTests(unittest.TestCase):
                 {"install_name": "@rpath/Reexport.framework/Reexport", "kind": "re-export"},
             ],
         )
+
+    def test_reads_segments_entry_point_and_chained_fixup_metadata(self):
+        trailing = b"\0" * 16
+        main = struct.pack("<IIQQ", 0x80000028, 24, 144, 0)
+        fixups = struct.pack("<IIII", 0x80000034, 16, 152, 8)
+        total_size = 32 + 72 + len(main) + len(fixups) + len(trailing)
+        segment = _segment_64("__TEXT", 0x100000000, 0x1000, 0, total_size, 7, 5)
+        payload = _macho_with_commands([segment, main, fixups], trailing)
+        slice_info = inspect_macho(io.BytesIO(payload), len(payload))["architectures"][0]
+
+        self.assertEqual(slice_info["segments"], [{
+            "name": "__TEXT",
+            "vm_address": "0x100000000",
+            "vm_size_bytes": 0x1000,
+            "file_offset_bytes": 0,
+            "file_size_bytes": total_size,
+            "max_protection": "rwx",
+            "initial_protection": "r-x",
+            "section_count": 0,
+        }])
+        self.assertEqual(slice_info["entry_point"], {
+            "file_offset_bytes": 144,
+            "stack_size_bytes": 0,
+            "segment": "__TEXT",
+            "mapped": True,
+            "executable": True,
+            "vm_address": "0x100000090",
+        })
+        self.assertEqual(slice_info["dyld_fixups"]["model"], "chained")
+        self.assertEqual(slice_info["dyld_fixups"]["chained"], [{
+            "offset_bytes": 152,
+            "size_bytes": 8,
+        }])
+
+    def test_reads_classic_dyld_info_ranges_without_decoding_them(self):
+        dyld_info = struct.pack(
+            "<II10I", 0x80000022, 48,
+            80, 4, 84, 4, 0, 0, 0, 0, 88, 4,
+        )
+        payload = _macho_with_commands([dyld_info], b"\0" * 12)
+        slice_info = inspect_macho(io.BytesIO(payload), len(payload))["architectures"][0]
+
+        self.assertEqual(slice_info["dyld_fixups"]["model"], "classic-opcodes")
+        self.assertEqual(slice_info["dyld_fixups"]["classic_dyld_info"][0]["rebase"], {
+            "offset_bytes": 80,
+            "size_bytes": 4,
+        })
+        self.assertEqual(slice_info["dyld_fixups"]["classic_dyld_info"][0]["export"], {
+            "offset_bytes": 88,
+            "size_bytes": 4,
+        })
+
+    def test_reads_export_trie_range(self):
+        exports = struct.pack("<IIII", 0x80000033, 16, 48, 4)
+        payload = _macho_with_commands([exports], b"\0" * 4)
+        slice_info = inspect_macho(io.BytesIO(payload), len(payload))["architectures"][0]
+        self.assertEqual(slice_info["dyld_fixups"]["exports_trie"], [{
+            "offset_bytes": 48,
+            "size_bytes": 4,
+        }])
+
+    def test_rejects_chained_fixup_data_outside_file(self):
+        command = struct.pack("<IIII", 0x80000034, 16, 1000, 4)
+        payload = _macho_with_commands([command])
+        with self.assertRaisesRegex(AnalysisError, "chained fixups.*outside"):
+            inspect_macho(io.BytesIO(payload), len(payload))
+
+    def test_rejects_lc_main_entry_outside_file(self):
+        command = struct.pack("<IIQQ", 0x80000028, 24, 0xFFFFFFFFFFFFFFFF, 0)
+        payload = _macho_with_commands([command])
+        with self.assertRaisesRegex(AnalysisError, "LC_MAIN entry point.*outside"):
+            inspect_macho(io.BytesIO(payload), len(payload))
+
+    def test_rejects_classic_dyld_range_outside_file(self):
+        command = struct.pack("<II10I", 0x22, 48, 80, 4, 0, 0, 0, 0, 0, 0, 0, 0)
+        payload = _macho_with_commands([command])
+        with self.assertRaisesRegex(AnalysisError, "dyld rebase.*outside"):
+            inspect_macho(io.BytesIO(payload), len(payload))
+
+    def test_rejects_segment_file_size_larger_than_virtual_size(self):
+        segment = _segment_64("__TEXT", 0x100000000, 16, 0, 32, 7, 5)
+        payload = _macho_with_commands([segment])
+        with self.assertRaisesRegex(AnalysisError, "file size exceeds its virtual size"):
+            inspect_macho(io.BytesIO(payload), len(payload))
+
+    def test_rejects_truncated_segment_section_table(self):
+        segment = bytearray(_segment_64("__TEXT", 0x100000000, 0x1000, 0, 32, 7, 5, sections=2))
+        segment.extend(b"\0" * 80)
+        struct.pack_into("<I", segment, 4, len(segment))
+        payload = _macho_with_commands([bytes(segment)])
+        with self.assertRaisesRegex(AnalysisError, "section table is truncated"):
+            inspect_macho(io.BytesIO(payload), len(payload))
 
     def test_rejects_invalid_dylib_name_offset(self):
         payload = bytearray(make_macho())
