@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Run a very small, dependency-free iOS ARM64 Mach-O app subset on Linux/AArch64.
+
+This is a development prototype, not an iOS compatibility runtime or sandbox.
+Only run apps you trust. The executable is streamed from the IPA to a temporary
+file, then removed; it is never extracted to the app directory.
+"""
+from __future__ import annotations
+
+import os
+import platform
+import re
+import signal
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
+
+ROOT = Path(__file__).resolve().parent
+APP_EXECUTABLE = ROOT / "app_macho_exec"
+MAX_APP_MEMBERS = 50_000
+MAX_OUTPUT_BYTES = 64 * 1024
+APP_RUN_TIMEOUT_SECONDS = 5
+
+
+class AppExecutionError(ValueError):
+    """The selected IPA is malformed or outside the supported execution subset."""
+
+
+class AppExecutionUnavailable(AppExecutionError):
+    """The host or build does not provide the constrained app executor."""
+
+
+def _check_supported_report(report: dict[str, Any]) -> tuple[str, str]:
+    app = report.get("app") or {}
+    binary = report.get("main_executable") or {}
+    if binary.get("format") != "Mach-O" or binary.get("architectures") != ["arm64"]:
+        raise AppExecutionError("Only a thin, 64-bit ARM64 iOS app executable is supported.")
+    platforms = binary.get("platforms") or []
+    if not platforms or any(value not in ("iOS", "iOS (legacy version command)") for value in platforms):
+        raise AppExecutionError("Only device iOS binaries are supported; simulator and unknown platform builds are rejected.")
+    if binary.get("encrypted") is True:
+        raise AppExecutionError("The selected executable is encrypted and cannot be loaded.")
+
+    bundles = (report.get("components") or {}).get("bundle_details") or []
+    if not bundles or not isinstance(bundles[0].get("binary"), dict):
+        raise AppExecutionError("The app's main Mach-O executable could not be inspected.")
+    slice_info = (bundles[0]["binary"].get("architectures") or [None])[0]
+    if not isinstance(slice_info, dict) or slice_info.get("file_type") != "executable":
+        raise AppExecutionError("The app's main binary is not an MH_EXECUTE executable.")
+    if slice_info.get("dependencies"):
+        raise AppExecutionError("This prototype does not load dylibs or system frameworks; the app must have no dynamic dependencies.")
+
+    fixups = slice_info.get("dyld_fixups") or {}
+    if any(item.get("size_bytes", 0) for item in fixups.get("chained", [])):
+        raise AppExecutionError("Chained dyld fixups are not integrated into the executor yet.")
+    for record in fixups.get("classic_dyld_info", []):
+        if any(record.get(kind, {}).get("size_bytes", 0) for kind in ("rebase", "bind", "weak_bind", "lazy_bind")):
+            raise AppExecutionError("Classic dyld rebase/bind streams are not integrated into the executor yet.")
+
+    executable_path = bundles[0].get("executable_path")
+    if not isinstance(executable_path, str):
+        raise AppExecutionError("CFBundleExecutable is missing or invalid.")
+    archive_path = PurePosixPath(executable_path)
+    if archive_path.is_absolute() or ".." in archive_path.parts or "\\" in executable_path:
+        raise AppExecutionError("The app's executable path is unsafe.")
+    if len(archive_path.parts) < 3 or not archive_path.parts[1].endswith(".app"):
+        raise AppExecutionError("The executable is not inside the main .app bundle.")
+    raw_name = str(app.get("display_name") or archive_path.parts[1][:-4])
+    name = "".join(character for character in raw_name if character.isprintable())[:128]
+    return executable_path, name or "iOS app"
+
+
+def _apply_process_limits() -> None:
+    """Limits accidental runaway behavior; this is not a security sandbox."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_CPU, (3, 4))
+        resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+    except (ImportError, OSError, ValueError):
+        # The outer wall-clock timeout remains active where a limit is unavailable.
+        pass
+
+
+def _read_limited(file_obj: Any) -> str:
+    file_obj.flush()
+    file_obj.seek(0)
+    payload = file_obj.read(MAX_OUTPUT_BYTES + 1)
+    if len(payload) > MAX_OUTPUT_BYTES:
+        payload = payload[:MAX_OUTPUT_BYTES] + b"\n[output truncated]"
+    return payload.decode("utf-8", "replace")
+
+
+def run_ipa(path: str | os.PathLike[str], display_filename: str | None = None) -> dict[str, Any]:
+    """Run the constrained supported subset of a user-selected IPA.
+
+    Arbitrary code execution is intentional here, but code runs with the local
+    server user's privileges. The browser UI requires explicit confirmation,
+    and the HTTP route applies a same-origin check to reduce cross-site launch
+    requests. That check is not authentication against other local processes.
+    """
+    machine = platform.machine().lower()
+    if machine not in ("aarch64", "arm64"):
+        raise AppExecutionUnavailable("Execution requires the target itself to be Linux/AArch64; x86_64 QEMU tests are not an iOS runtime.")
+    if not APP_EXECUTABLE.is_file() or not os.access(APP_EXECUTABLE, os.X_OK):
+        raise AppExecutionUnavailable("The native app executor is not built. Run python3 build_wasm.py with a C compiler installed.")
+
+    try:
+        report = analyze_ipa(path, display_filename=display_filename)
+    except AnalysisError as exc:
+        raise AppExecutionError(str(exc)) from exc
+    executable_path, app_name = _check_supported_report(report)
+
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_APP_MEMBERS:
+                raise AppExecutionError(f"IPA contains more than {MAX_APP_MEMBERS} archive entries.")
+            matching = [info for info in infos if info.filename == executable_path]
+            if len(matching) != 1:
+                raise AppExecutionError("The main app executable is missing or duplicated in the IPA.")
+            member = matching[0]
+            if member.file_size <= 0 or member.file_size > MAX_IPA_BYTES:
+                raise AppExecutionError("The main app executable is empty or exceeds the 512 MiB size limit.")
+            with tempfile.TemporaryDirectory(prefix="open-minis-app-") as directory:
+                image_path = Path(directory) / "app.macho"
+                written = 0
+                with archive.open(member, "r") as source, image_path.open("xb") as target:
+                    while True:
+                        block = source.read(64 * 1024)
+                        if not block:
+                            break
+                        written += len(block)
+                        if written > MAX_IPA_BYTES:
+                            raise AppExecutionError("The decompressed executable exceeds the 512 MiB size limit.")
+                        target.write(block)
+                if written != member.file_size:
+                    raise AppExecutionError("The app executable was truncated while reading the IPA.")
+                image_path.chmod(0o500)
+
+                command = [str(APP_EXECUTABLE), str(image_path), app_name]
+                environment = {"PATH": os.defpath, "LC_ALL": "C"}
+                with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file, \
+                     tempfile.TemporaryFile() as result_file:
+                    command.append(str(result_file.fileno()))
+                    try:
+                        process = subprocess.Popen(
+                            command,
+                            stdin=subprocess.DEVNULL,
+                            stdout=stdout_file,
+                            stderr=stderr_file,
+                            cwd=directory,
+                            env=environment,
+                            close_fds=True,
+                            pass_fds=(result_file.fileno(),),
+                            start_new_session=True,
+                            preexec_fn=_apply_process_limits,
+                        )
+                    except OSError as exc:
+                        raise AppExecutionUnavailable(f"Could not start the native app executor: {exc}") from exc
+                    try:
+                        return_code = process.wait(timeout=APP_RUN_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired as exc:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                        raise AppExecutionError("The app did not return within the 5-second execution limit.") from exc
+                    stdout = _read_limited(stdout_file)
+                    stderr = _read_limited(stderr_file)
+                    result_channel = _read_limited(result_file)
+
+                if return_code != 0:
+                    detail = stderr.strip() or f"native executor exited with status {return_code}"
+                    raise AppExecutionError(detail)
+                match = re.fullmatch(r"MACHO_APP_EXECUTED return=(-?\d+)\n?", result_channel)
+                if not match:
+                    raise AppExecutionError("The native executor returned without a recognized app result.")
+                return {
+                    "app": report["app"],
+                    "return_value": int(match.group(1)),
+                    "stdout": stdout.strip(),
+                    "stderr": stderr.strip(),
+                    "execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; no Darwin or UIKit",
+                }
+    except AppExecutionError:
+        raise
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise AppExecutionError(f"Could not read or run the IPA: {exc}") from exc

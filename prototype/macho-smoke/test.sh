@@ -70,8 +70,65 @@ if command -v "$AARCH64_CC" >/dev/null 2>&1 && command -v "$QEMU_AARCH64" >/dev/
   echo "AARCH64_QEMU_USER_START (Linux/AArch64 process emulated on this host)"
   "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$BUILD/two-segment.macho"
   "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$BUILD/linked-symbol.macho"
+  python3 "$HERE/make_minimal_app.py" "$BUILD/minimal-app.ipa"
+  python3 - "$BUILD/minimal-app.ipa" "$BUILD/minimal-app.macho" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "r") as archive:
+    with archive.open("Payload/MiniSmoke.app/MiniSmoke") as source, open(sys.argv[2], "wb") as target:
+        target.write(source.read())
+PY
+  "$AARCH64_CC" -static -std=c11 -Wall -Wextra -Werror -O2 \
+    "$HERE/app_macho_exec.c" -o "$BUILD/app_macho_exec.aarch64"
+  "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.aarch64" \
+    "$BUILD/minimal-app.macho" "Mini Smoke" 3 3>"$BUILD/app-result.txt"
+  app_result=$(cat "$BUILD/app-result.txt")
+  echo "$app_result"
+  echo "$app_result" | grep -F "MACHO_APP_EXECUTED return=42" >/dev/null
+  python3 - "$BUILD/minimal-app.macho" "$BUILD" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1]).read_bytes()
+directory = Path(sys.argv[2])
+
+image = bytearray(source)
+# LC_BUILD_VERSION follows two segments (72 bytes each) and LC_MAIN (24 bytes).
+struct.pack_into("<I", image, 32 + 72 + 72 + 24 + 8, 7)  # iOS Simulator, not device iOS
+directory.joinpath("wrong-platform.macho").write_bytes(image)
+
+image = bytearray(source)
+struct.pack_into("<Q", image, 32 + 144 + 8, 0x4000)  # entry into __DATA
+directory.joinpath("entry-in-data-app.macho").write_bytes(image)
+
+image = bytearray(source)
+struct.pack_into("<Q", image, 32 + 72 + 24, 0x100000000)  # overlap __TEXT
+directory.joinpath("overlapping-app.macho").write_bytes(image)
+
+image = bytearray(source)
+struct.pack_into("<I", image, 32 + 60, 7)  # __TEXT initprot = RWX
+directory.joinpath("writable-executable-app.macho").write_bytes(image)
+
+image = bytearray(source)
+struct.pack_into("<II", image, 32 + 192, 0x0C, 32)  # LC_LOAD_DYLIB
+struct.pack_into("<I", image, 32 + 192 + 8, 24)
+image[32 + 192 + 24:32 + 192 + 26] = b"x\0"
+struct.pack_into("<II", image, 16, 5, 224)  # command count and command bytes
+directory.joinpath("dynamic-dependency-app.macho").write_bytes(image)
+PY
+  for bad in "$BUILD/wrong-platform.macho" "$BUILD/entry-in-data-app.macho" \
+      "$BUILD/overlapping-app.macho" "$BUILD/writable-executable-app.macho" \
+      "$BUILD/dynamic-dependency-app.macho"; do
+    if "$QEMU_AARCH64" -cpu max "$BUILD/app_macho_exec.aarch64" "$bad" "Mini Smoke" 3 3>/dev/null >/dev/null 2>&1; then
+      echo "FAIL: app executor accepted $(basename "$bad")" >&2
+      exit 1
+    fi
+  done
+  echo "AARCH64_QEMU_APP_EXEC_OK .app entry returned 42; unsupported platform, entry, overlap, W+X, and dylib cases rejected"
   for bad in "$BUILD/modified-code.macho" "$BUILD/overlapping-segments.macho" \
-    "$BUILD/entry-in-data.macho" "$BUILD/modified-linked-code.macho"; do
+      "$BUILD/entry-in-data.macho" "$BUILD/modified-linked-code.macho"; do
     if "$QEMU_AARCH64" -cpu max "$BUILD/macho_loader.aarch64" "$bad" >/dev/null 2>&1; then
       echo "FAIL: AArch64 loader accepted $(basename "$bad")" >&2
       exit 1

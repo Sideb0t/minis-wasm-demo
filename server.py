@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Local Open Minis server: WASM smoke test and read-only IPA inspector."""
+"""Local Open Minis server: WASM smoke test, IPA inspector, and constrained Mach-O runner."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePosixPath
+import ipaddress
 import json
+import os
+import platform
 import re
 import tempfile
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
+from app_runner import APP_EXECUTABLE, AppExecutionError, AppExecutionUnavailable, run_ipa
 from ipa_analyzer import AnalysisError, MAX_IPA_BYTES, analyze_ipa
 
 HOST = "127.0.0.1"
@@ -38,7 +42,17 @@ class DemoHandler(BaseHTTPRequestHandler):
             "/demo.wasm": ("demo.wasm", "application/wasm"),
         }
         if self.path == "/health":
-            self._json(200, {"ok": True, "ipa_inspection": True, "ipa_execution": False})
+            can_execute = (
+                platform.machine().lower() in ("aarch64", "arm64")
+                and APP_EXECUTABLE.is_file()
+                and os.access(APP_EXECUTABLE, os.X_OK)
+            )
+            self._json(200, {
+                "ok": True,
+                "ipa_inspection": True,
+                "ipa_execution": can_execute,
+                "ipa_execution_scope": "thin dependency-free ARM64 iOS MH_EXECUTE only; no Darwin or UIKit",
+            })
             return
         route = routes.get(self.path)
         if route is None:
@@ -55,6 +69,9 @@ class DemoHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/analyze":
             self._analyze_upload()
+            return
+        if self.path == "/launch":
+            self._launch_upload()
             return
         if self.path != "/save":
             self._reply(404, "Not found\n")
@@ -79,6 +96,71 @@ class DemoHandler(BaseHTTPRequestHandler):
         # The endpoint always writes this one fixed file; request data never affects its path.
         (data_dir / "result.txt").write_bytes(value + b"\n")
         self._reply(201, "Saved to data/result.txt\n")
+
+    def _launch_upload(self):
+        origin_header = self.headers.get("Origin", "")
+        host_header = self.headers.get("Host", "")
+        try:
+            origin = urlsplit(origin_header)
+            request_host = urlsplit("//" + host_header)
+            host_name = request_host.hostname or ""
+            is_loopback = host_name.lower() == "localhost" or ipaddress.ip_address(host_name).is_loopback
+            same_origin = (
+                origin.scheme == "http"
+                and not origin.username
+                and not origin.password
+                and origin.hostname == request_host.hostname
+                and origin.port == request_host.port
+                and is_loopback
+            )
+        except ValueError:
+            same_origin = False
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if not same_origin or (fetch_site and fetch_site != "same-origin"):
+            self._json(403, {"error": "App launch accepts only same-origin requests from this local page."})
+            return
+        if not self.headers.get("Content-Type", "").lower().startswith("application/octet-stream"):
+            self._json(415, {"error": "Upload must use application/octet-stream."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._json(400, {"error": "A valid Content-Length is required."})
+            return
+        if length < 1:
+            self._json(400, {"error": "The uploaded file is empty."})
+            return
+        if length > MAX_IPA_BYTES:
+            self._json(413, {"error": f"IPA uploads are limited to {MAX_IPA_BYTES // (1024 * 1024)} MiB."})
+            return
+
+        supplied_name = unquote(self.headers.get("X-IPA-Filename", "upload.ipa"))
+        display_name = PurePosixPath(supplied_name.replace("\\", "/")).name or "upload.ipa"
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="open-minis-launch-", suffix=".ipa", delete=False) as upload:
+                temporary_path = Path(upload.name)
+                remaining = length
+                while remaining:
+                    block = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                    if not block:
+                        raise AppExecutionError("Upload ended before the declared file size was received.")
+                    upload.write(block)
+                    remaining -= len(block)
+            result = run_ipa(temporary_path, display_filename=display_name)
+            self._json(200, result)
+        except AppExecutionUnavailable as exc:
+            self._json(501, {"error": str(exc)})
+        except AppExecutionError as exc:
+            self._json(422, {"error": str(exc)})
+        except (OSError, ValueError) as exc:
+            self._json(500, {"error": f"Could not launch the uploaded IPA: {exc}"})
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _analyze_upload(self):
         if not self.headers.get("Content-Type", "").lower().startswith("application/octet-stream"):
@@ -128,5 +210,6 @@ class DemoHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print(f"Serving on http://{HOST}:{PORT}/ (Ctrl+C to stop)")
-    print(f"IPA inspection accepts local uploads up to {MAX_IPA_BYTES // (1024 * 1024)} MiB; app execution is not supported.")
+    print(f"IPA inspection and constrained launch accept local uploads up to {MAX_IPA_BYTES // (1024 * 1024)} MiB.")
+    print("Launch supports only dependency-free iOS ARM64 executables on Linux/AArch64; app code is not sandboxed.")
     HTTPServer((HOST, PORT), DemoHandler).serve_forever()

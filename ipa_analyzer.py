@@ -809,17 +809,18 @@ def analyze_ipa(path: str | os.PathLike[str], display_filename: str | None = Non
                 },
                 "execution_assessment": {
                     "can_launch_as_linux_app": False,
-                    "verdict": "Inspection only — this IPA is not launchable on Linux as-is.",
+                    "verdict": "No general iOS runtime — only a narrow Mach-O entry subset can run on Linux/AArch64.",
                     "reason": (
                         "An iOS app is a Mach-O program built for Apple's Darwin/iOS runtime. "
                         "An ARM64 CPU match does not provide iOS system frameworks such as UIKit, "
-                        "Apple's process services, or iOS signing/runtime behavior. This tool does "
-                        "not emulate iOS and never executes the app."
+                        "Apple's process services, or iOS signing/runtime behavior. A separate "
+                        "experimental runner can call LC_MAIN only for thin, unencrypted ARM64 "
+                        "device-iOS executables with no dylib dependencies or dyld fixups; it is "
+                        "not a full iOS runtime and does not display a normal app UI."
                     ),
                     "next_step": (
-                        "Use this report to check the target app's architecture, encryption, minimum OS, "
-                        "and bundled components; a real iOS runtime or a purpose-built compatibility "
-                        "layer would still be required to launch it."
+                        "Use Run supported app only for the constrained subset on Linux/AArch64. Typical "
+                        "iOS apps need a real iOS runtime or a much larger compatibility layer."
                     ),
                 },
             }

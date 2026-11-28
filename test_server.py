@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """HTTP-level tests for the local Minis server routes."""
 import json
+import os
 import plistlib
+import platform
 import struct
 import tempfile
 import threading
@@ -11,7 +13,9 @@ import urllib.request
 import zipfile
 from http.server import HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
+from app_runner import APP_EXECUTABLE
 from server import DemoHandler
 
 
@@ -48,7 +52,13 @@ class LocalServerTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/health", timeout=3) as response:
             data = json.load(response)
         self.assertTrue(data["ipa_inspection"])
-        self.assertFalse(data["ipa_execution"])
+        self.assertEqual(
+            data["ipa_execution"],
+            platform.machine().lower() in ("aarch64", "arm64")
+            and APP_EXECUTABLE.is_file()
+            and os.access(APP_EXECUTABLE, os.X_OK),
+        )
+        self.assertIn("no Darwin or UIKit", data["ipa_execution_scope"])
 
     def test_upload_returns_inspection_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -81,6 +91,60 @@ class LocalServerTests(unittest.TestCase):
             urllib.request.urlopen(request, timeout=5)
         self.assertEqual(context.exception.code, 422)
         self.assertIn("IPA", json.load(context.exception)["error"])
+
+    def test_launch_route_refuses_non_aarch64_hosts(self):
+        if platform.machine().lower() in ("aarch64", "arm64"):
+            self.skipTest("this host can attempt only the explicitly supported ARM64 subset")
+        request = urllib.request.Request(
+            self.base + "/launch",
+            data=b"not an IPA",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-IPA-Filename": "bad.ipa",
+                "Origin": self.base,
+            },
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(context.exception.code, 501)
+        self.assertIn("Linux/AArch64", json.load(context.exception)["error"])
+
+    def test_launch_route_rejects_cross_origin_requests(self):
+        request = urllib.request.Request(
+            self.base + "/launch",
+            data=b"not an IPA",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-IPA-Filename": "bad.ipa",
+                "Origin": "https://attacker.example",
+            },
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(context.exception.code, 403)
+
+    @patch("server.run_ipa", return_value={"app": {"display_name": "Mini Smoke"}, "return_value": 42})
+    def test_launch_route_streams_to_runner_and_removes_temporary_ipa(self, mock_run):
+        request = urllib.request.Request(
+            self.base + "/launch",
+            data=b"synthetic package bytes",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-IPA-Filename": "mini%20smoke.ipa",
+                "Origin": self.base,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result = json.load(response)
+        self.assertEqual(result["return_value"], 42)
+        self.assertEqual(result["app"]["display_name"], "Mini Smoke")
+        mock_run.assert_called_once()
+        temporary_path = Path(mock_run.call_args.args[0])
+        self.assertEqual(mock_run.call_args.kwargs["display_filename"], "mini smoke.ipa")
+        self.assertFalse(temporary_path.exists())
 
 
 if __name__ == "__main__":
